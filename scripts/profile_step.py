@@ -4,6 +4,17 @@
         --attn-backend paged_flash --block-size 256 --enable-cuda-graphs --batches 1,8,32,128,200
     python scripts/profile_step.py --tiny --batches 1,8,32          # CPU smoke run, random 2-layer model
     ... --kernels 1,128 --top 30     # plus GPU time per kernel at those batch sizes (torch.profiler)
+    ... --async-scheduling --nsys    # production step path, no added syncs, for Nsight Systems:
+
+    nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-graph-trace=node \
+        --capture-range=cudaProfilerApi --capture-range-end=stop -o results/nsys/RUN \
+        python scripts/profile_step.py ... --async-scheduling --nsys
+    python scripts/nsys_step_report.py results/nsys/RUN.nsys-rep
+
+    With --nsys the phase timer is off (it syncs the device inside every step, which would
+    hide exactly the host/GPU overlap being measured). Each measured decode step is an NVTX
+    range "decode N=<batch>", prefill and warm-up are "setup N=<batch>", and the capture
+    starts after the engine is built and its graphs captured (cudaProfilerStart).
 
 For each batch size N: admit N requests with `--prompt-len` random tokens, run prefill until
 all N are decoding, then time `--steps` decode steps split into schedule / build_inputs /
@@ -42,7 +53,8 @@ def build_engine(args: argparse.Namespace) -> LLMEngine:
                         max_num_batched_tokens=args.max_num_batched_tokens,
                         num_gpu_blocks=args.num_blocks,
                         quantization=getattr(args, "quantization", None),
-                        tensor_parallel_size=getattr(args, "tensor_parallel_size", 1))
+                        tensor_parallel_size=getattr(args, "tensor_parallel_size", 1),
+                        async_scheduling=getattr(args, "async_scheduling", False))
     if args.tiny:
         from emberserve.model.qwen2 import Qwen2ForCausalLM, reset_parameters_deterministic
 
@@ -160,6 +172,41 @@ def run_batch(engine: LLMEngine, timer: PhaseTimer, n: int, prompt_len: int, ste
     return m
 
 
+def run_batch_nsys(engine: LLMEngine, n: int, prompt_len: int, steps: int, vocab: int,
+                   seed: int) -> dict:
+    """The same workload as run_batch with no device syncs inside a step: NVTX ranges mark
+    setup and each measured decode step for Nsight Systems. Returns host wall time per step
+    (no sync, so it is the step period the host sees, not GPU time)."""
+    cuda = engine.device.type == "cuda"
+    push = torch.cuda.nvtx.range_push if cuda else (lambda _msg: None)
+    pop = torch.cuda.nvtx.range_pop if cuda else (lambda: None)
+    rng = random.Random(seed)
+    engine.reset()
+    sp = SamplingParams.greedy(max_tokens=steps + 4, ignore_eos=True)
+    push(f"setup N={n}")
+    for i in range(n):
+        engine.add_request(f"n{n}-{i}", [rng.randrange(1, vocab) for _ in range(prompt_len)], sp)
+    while engine.scheduler.num_waiting:
+        engine.step()
+    engine.step()
+    engine.step()
+    pop()
+    walls = []
+    for _ in range(steps):
+        t0 = time.perf_counter()
+        push(f"decode N={n}")
+        outs = engine.step()
+        pop()
+        walls.append((time.perf_counter() - t0) * 1e3)
+        assert len(outs) == n, f"batch drained: {len(outs)} != {n}"
+    if cuda:
+        torch.cuda.synchronize()
+    engine.reset()
+    walls.sort()
+    return {"n": n, "host_step_ms_mean": sum(walls) / len(walls),
+            "host_step_ms_p50": walls[len(walls) // 2]}
+
+
 def profile_kernels(engine: LLMEngine, n: int, prompt_len: int, steps: int, vocab: int,
                     seed: int, top: int) -> list[dict]:
     """GPU time per kernel over `steps` decode steps at batch `n` (torch.profiler / CUPTI;
@@ -227,6 +274,11 @@ def main() -> int:
     ap.add_argument("--kernels", default=None,
                     help="also list GPU time per kernel at these batch sizes, e.g. 1,128 (CUDA only)")
     ap.add_argument("--top", type=int, default=25, help="kernels to print with --kernels")
+    ap.add_argument("--async-scheduling", action="store_true",
+                    help="schedule step N+1 before reading step N's tokens (the serve default on CUDA)")
+    ap.add_argument("--nsys", action="store_true",
+                    help="no phase timer (it syncs inside the step); NVTX ranges per step and "
+                         "cudaProfilerStart/Stop around the batches, for nsys --capture-range=cudaProfilerApi")
     args = ap.parse_args()
     if args.tiny:
         args.prompt_len = min(args.prompt_len, 32)
@@ -236,6 +288,8 @@ def main() -> int:
 
     engine = build_engine(args)
     vocab = engine.model_config.vocab_size
+    if args.nsys:
+        return run_nsys(engine, args, batches, vocab)
     timer = PhaseTimer(engine)
     rows = []
     hdr = f"{'N':>4} " + " ".join(f"{p:>13}" for p in PHASES) + f" {'unaccounted':>12} {'total':>8} {'ms/seq':>8}"
@@ -275,6 +329,37 @@ def main() -> int:
         Path(args.out).write_text(json.dumps(meta, indent=1))
         print(f"wrote {args.out}")
     engine.shutdown()  # tensor-parallel workers, if any
+    return 0
+
+
+def run_nsys(engine: LLMEngine, args: argparse.Namespace, batches: list[int], vocab: int) -> int:
+    cuda = engine.device.type == "cuda"
+    print(f"nsys mode: backend={args.attn_backend} block={args.block_size} graphs={args.enable_cuda_graphs} "
+          f"async={args.async_scheduling} prompt_len={args.prompt_len} steps={args.steps}")
+    if cuda:
+        torch.cuda.synchronize()
+        torch.cuda.profiler.start()
+    rows = []
+    try:
+        for n in batches:
+            r = run_batch_nsys(engine, n, args.prompt_len, args.steps, vocab, args.seed)
+            rows.append(r)
+            print(f"N={n:>4}  host step {r['host_step_ms_mean']:.3f} ms mean, {r['host_step_ms_p50']:.3f} p50")
+    finally:
+        if cuda:
+            torch.cuda.synchronize()
+            torch.cuda.profiler.stop()
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        meta = {"kind": "profile_step_nsys", "device": args.device, "dtype": args.dtype,
+                "attn_backend": args.attn_backend, "block_size": args.block_size,
+                "cuda_graphs": args.enable_cuda_graphs, "async_scheduling": args.async_scheduling,
+                "prompt_len": args.prompt_len, "steps": args.steps, "torch": torch.__version__,
+                "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+                "rows": rows}
+        Path(args.out).write_text(json.dumps(meta, indent=1))
+        print(f"wrote {args.out}")
+    engine.shutdown()
     return 0
 
 

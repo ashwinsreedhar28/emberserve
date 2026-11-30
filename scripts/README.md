@@ -36,7 +36,8 @@ this page says which one to reach for. Run them from the repo root.
 
 | script | what it does |
 |---|---|
-| `profile_step.py` | where a decode step's wall time goes, per phase (`--kernels` for per-kernel) |
+| `profile_step.py` | where a decode step's wall time goes, per phase (`--kernels` for per-kernel; `--async-scheduling --nsys` for an Nsight Systems capture of the production step path) |
+| `nsys_step_report.py` | reads that capture: per batch size, GPU busy vs idle per decode step (inside the step and between steps), ops and graph launches, host and CUDA API time |
 | `profile_mixed_step.py` | a mixed prefill + decode step, kernel by kernel |
 | `step_trace_report.py` | reads `EMBERSERVE_STEP_TRACE`: per-step GPU time, idle gaps, syncs |
 | `stall_report.py` | reads `EMBERSERVE_STEP_LOG`: where the time went at saturation |
