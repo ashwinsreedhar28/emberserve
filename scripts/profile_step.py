@@ -6,15 +6,18 @@
     ... --kernels 1,128 --top 30     # plus GPU time per kernel at those batch sizes (torch.profiler)
     ... --async-scheduling --nsys    # production step path, no added syncs, for Nsight Systems:
 
-    nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-graph-trace=node \
+    nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-graph-trace=graph \
         --capture-range=cudaProfilerApi --capture-range-end=stop -o results/nsys/RUN \
         python scripts/profile_step.py ... --async-scheduling --nsys
     python scripts/nsys_step_report.py results/nsys/RUN.nsys-rep
 
-    With --nsys the phase timer is off (it syncs the device inside every step, which would
-    hide exactly the host/GPU overlap being measured). Each measured decode step is an NVTX
-    range "decode N=<batch>", prefill and warm-up are "setup N=<batch>", and the capture
-    starts after the engine is built and its graphs captured (cudaProfilerStart).
+    Use --cuda-graph-trace=graph (default above) to avoid per-node tracing overhead on
+    small-batch decode steps; pass --cuda-graph-trace=node only when you want an optional
+    per-kernel breakdown inside captured graphs. With --nsys the phase timer is off (it
+    syncs the device inside every step, which would hide exactly the host/GPU overlap
+    being measured). Each measured decode step is an NVTX range "decode N=<batch>",
+    prefill and warm-up are "setup N=<batch>", and the capture starts after the engine is
+    built and its graphs captured (cudaProfilerStart).
 
 For each batch size N: admit N requests with `--prompt-len` random tokens, run prefill until
 all N are decoding, then time `--steps` decode steps split into schedule / build_inputs /
@@ -198,6 +201,7 @@ def run_batch_nsys(engine: LLMEngine, n: int, prompt_len: int, steps: int, vocab
         outs = engine.step()
         pop()
         walls.append((time.perf_counter() - t0) * 1e3)
+        assert engine.last_step_scheduled, "measured decode step scheduled no work"
         assert len(outs) == n, f"batch drained: {len(outs)} != {n}"
     if cuda:
         torch.cuda.synchronize()
@@ -285,6 +289,12 @@ def main() -> int:
     batches = [int(b) for b in args.batches.split(",")]
     if max(batches) > args.max_num_seqs:
         raise SystemExit(f"--max-num-seqs {args.max_num_seqs} < largest batch {max(batches)}")
+    if args.prompt_len + args.steps + 4 > args.max_model_len:
+        raise SystemExit(f"--prompt-len {args.prompt_len} + --steps {args.steps} + 4 exceeds "
+                         f"--max-model-len {args.max_model_len}")
+    if args.nsys and args.tensor_parallel_size > 1:
+        raise SystemExit("--nsys does not support --tensor-parallel-size > 1 "
+                         "(profiler start/stop and NVTX only instrument rank 0)")
 
     engine = build_engine(args)
     vocab = engine.model_config.vocab_size
@@ -333,6 +343,10 @@ def main() -> int:
 
 
 def run_nsys(engine: LLMEngine, args: argparse.Namespace, batches: list[int], vocab: int) -> int:
+    if args.tensor_parallel_size > 1:
+        engine.shutdown()
+        raise SystemExit("--nsys does not support --tensor-parallel-size > 1 "
+                         "(profiler start/stop and NVTX only instrument rank 0)")
     cuda = engine.device.type == "cuda"
     print(f"nsys mode: backend={args.attn_backend} block={args.block_size} graphs={args.enable_cuda_graphs} "
           f"async={args.async_scheduling} prompt_len={args.prompt_len} steps={args.steps}")
