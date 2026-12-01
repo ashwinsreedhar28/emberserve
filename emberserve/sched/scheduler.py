@@ -209,19 +209,27 @@ class Scheduler:
 
     def _schedule_decode(self) -> SchedulerOutput:
         """Reserve one slot per running request, preempting the youngest on overflow."""
-        bm = self.block_manager
+        bm_append = self.block_manager.append_slots
+        running = self.running
+        max_model_len = self.config.max_model_len
         preempted: list[Request] = []
         scheduled: list[Request] = []
         query_lens: list[int] = []
+        any_multi = False
+        total_q = 0
         i = 0
-        while i < len(self.running):
-            req = self.running[i]
-            if self._finishes_on_resolve(req):
-                i += 1
-                continue
-            n_slots = 1 + len(req.draft_tokens)  # speculative drafts ride in the same step
+        while i < len(running):
+            req = running[i]
+            if req.pending_row is not None:
+                n_out = len(req.output_token_ids)
+                if (n_out + 1 >= req.sampling_params.max_tokens
+                        or len(req.prompt_token_ids) + n_out + 1 >= max_model_len):
+                    i += 1
+                    continue
+            drafts = req.draft_tokens
+            n_slots = 1 + len(drafts) if drafts else 1  # speculative drafts ride in the same step
             try:
-                bm.append_slots(req.seq_id, n_slots)
+                bm_append(req.seq_id, n_slots)
             except OutOfBlocksError:
                 victim = self._preempt_youngest()
                 preempted.append(victim)
@@ -230,12 +238,15 @@ class Scheduler:
                 continue  # retry the same request with the freed blocks
             scheduled.append(req)
             query_lens.append(n_slots)
+            total_q += n_slots
+            if n_slots > 1:
+                any_multi = True
             i += 1
         # Every scheduled request has its slot(s); victims were removed from `running`.
         # A draft row has query_len > 1 and attends through the cache like a chunk, so the
         # step routes through the prefill attention path when any request drafted.
-        return SchedulerOutput(scheduled, any(q > 1 for q in query_lens), query_lens, preempted,
-                               num_decode_tokens=sum(query_lens))
+        return SchedulerOutput(scheduled, any_multi, query_lens, preempted,
+                               num_decode_tokens=total_q)
 
     # ---- chunked prefill -------------------------------------------------------------
     def _prefill_remaining(self, req: Request) -> int:

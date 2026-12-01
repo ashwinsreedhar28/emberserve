@@ -56,6 +56,8 @@ class AttnMetadata:
     # Packed rows whose logits the step needs (int64, device). Default: the last row of
     # every sequence. Speculative decoding asks for every row of a draft sequence.
     logit_indices: torch.Tensor | None = None
+    # Contiguous [2, batch] int64 view of (positions, slot_mapping) for single-op graph copy.
+    pos_slot_2d: torch.Tensor | None = None
 
     @property
     def num_seqs(self) -> int:

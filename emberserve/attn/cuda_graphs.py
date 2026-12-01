@@ -57,14 +57,16 @@ class CUDAGraphRunner:
         self._metas: dict[int, AttnMetadata] = {}
         self._pool = None
         self._captured = False
+        self._dirty_rows = 0
         self._alloc_static()
 
     # ---- static buffers ------------------------------------------------------------
     def _alloc_static(self) -> None:
         n, dev = self.max_bucket, self.device
         self.input_ids = torch.zeros(n, dtype=torch.int64, device=dev)
-        self.positions = torch.zeros(n, dtype=torch.int64, device=dev)
-        self.slot_mapping = torch.zeros(n, dtype=torch.int64, device=dev)
+        self._pos_slot = torch.zeros((2, n), dtype=torch.int64, device=dev)
+        self.positions = self._pos_slot[0]
+        self.slot_mapping = self._pos_slot[1]
         self.block_tables = torch.zeros((n, self.max_blocks), dtype=torch.int32, device=dev)
         self.context_lens = torch.ones(n, dtype=torch.int32, device=dev)
         self.cu_seqlens_q = torch.arange(n + 1, dtype=torch.int32, device=dev)
@@ -78,17 +80,17 @@ class CUDAGraphRunner:
         rows = torch.arange(start, end, device=self.device)
         return self.scratch_block * self.block_size + rows % self.block_size
 
-    def _fill_padding(self, start: int) -> None:
-        """Rows [start, max_bucket) become harmless dummies."""
-        n = self.max_bucket
+    def _fill_padding(self, start: int, end: int | None = None) -> None:
+        """Rows [start, end) become harmless dummies."""
+        n = self.max_bucket if end is None else min(end, self.max_bucket)
         if start >= n:
             return
-        self.input_ids[start:].zero_()
-        self.positions[start:].zero_()
-        self.slot_mapping[start:] = self._scratch_slots(start, n)
-        self.block_tables[start:].zero_()
-        self.block_tables[start:, 0] = self.scratch_block
-        self.context_lens[start:] = 1
+        self.input_ids[start:n].zero_()
+        self.positions[start:n].zero_()
+        self.slot_mapping[start:n] = self._scratch_slots(start, n)
+        self.block_tables[start:n].zero_()
+        self.block_tables[start:n, 0] = self.scratch_block
+        self.context_lens[start:n] = 1
 
     def _meta(self, bucket: int) -> AttnMetadata:
         """Metadata whose tensors are VIEWS of the static buffers (kept for replay)."""
@@ -136,6 +138,7 @@ class CUDAGraphRunner:
         torch.cuda.synchronize(self.device)
         # Capture ran real KV writes into scratch; wipe anything it may have touched.
         self.backend.reset()
+        self._dirty_rows = 0
         self._captured = True
 
     def _diagnose(self, bucket: int, capture_err: Exception) -> str:
@@ -181,10 +184,11 @@ class CUDAGraphRunner:
             g.reset()
         self.graphs.clear()
 
-    def run(self, input_ids: Tensor, meta: AttnMetadata) -> Tensor:
-        """Replay the decode graph for `meta`; returns logits `[B, vocab]` (a fresh copy).
+    def run(self, input_ids: Tensor, meta: AttnMetadata, *, clone_logits: bool = True) -> Tensor:
+        """Replay the decode graph for `meta`; returns logits `[B, vocab]`.
 
         Falls back to eager execution when B exceeds the largest bucket.
+        Pass `clone_logits=False` when the caller consumes logits before the next replay.
         """
         assert self._captured, "call capture() first"
         assert not meta.is_prefill and all(n == 1 for n in meta.query_lens), \
@@ -199,20 +203,25 @@ class CUDAGraphRunner:
         assert nb <= self.max_blocks, (nb, self.max_blocks)
 
         self.input_ids[:batch].copy_(input_ids)
-        self.positions[:batch].copy_(meta.positions)
-        self.slot_mapping[:batch].copy_(meta.slot_mapping)
-        self.block_tables[:batch, :nb].copy_(meta.block_tables.clamp_min(0))
-        if nb < self.max_blocks:
-            self.block_tables[:batch, nb:].zero_()
+        if meta.pos_slot_2d is not None:
+            self._pos_slot[:, :batch].copy_(meta.pos_slot_2d)
+        else:
+            self.positions[:batch].copy_(meta.positions)
+            self.slot_mapping[:batch].copy_(meta.slot_mapping)
+        bt = (meta.block_tables_nonneg if meta.block_tables_nonneg is not None
+              else meta.block_tables.clamp_min(0))
+        self.block_tables[:batch, :nb].copy_(bt)
         if meta.context_lens_t is not None:
             self.context_lens[:batch].copy_(meta.context_lens_t)
         else:
             self.context_lens[:batch].copy_(
                 index_tensor(meta.context_lens, torch.int32, self.device))
-        if batch < bucket:
-            self._fill_padding(batch)
+        if batch < self._dirty_rows:
+            self._fill_padding(batch, self._dirty_rows)
+        self._dirty_rows = batch
         self.graphs[bucket].replay()
-        return self.logits[:batch].clone()
+        out = self.logits[:batch]
+        return out.clone() if clone_logits else out
 
     def __repr__(self) -> str:
         return (f"CUDAGraphRunner(buckets={self.buckets}, max_blocks={self.max_blocks}, "

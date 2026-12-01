@@ -112,8 +112,14 @@ class Sampler:
         it back later, after the next step has been launched)."""
         assert logits.dim() == 2 and logits.shape[0] == len(requests), \
             f"logits {tuple(logits.shape)} vs {len(requests)} requests"
-        logits = logits.to(self.device).float()
+        if logits.device != self.device:
+            logits = logits.to(self.device)
         params = [r.sampling_params for r in requests]
+        # Pure greedy without repetition penalty: argmax is order-preserving in fp16/bf16/fp32,
+        # so skip the [B, vocab] fp32 cast and allocation.
+        if all(p.temperature == 0.0 and p.repetition_penalty == 1.0 for p in params):
+            return torch.argmax(logits, dim=-1)
+        logits = logits.float()
         # Repetition penalty is per row by construction (each row's own token set); it is
         # off by default and stays a launch per penalized row, still with no sync.
         for i, (req, p) in enumerate(zip(requests, params, strict=True)):

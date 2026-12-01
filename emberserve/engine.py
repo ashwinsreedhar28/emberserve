@@ -24,6 +24,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from emberserve import dist as tpdist
@@ -112,6 +113,7 @@ class StepPlan:
     fill_rows: list[int] = field(default_factory=list)
     fill_src: list[int] = field(default_factory=list)
     logit_rows: list[int] = field(default_factory=list)
+    pending_identity: bool = False
 
 
 KV_WORKSPACE_BYTES = 1 << 30  # graph mempool, allocator slack, sampler scratch, Triton/cuBLAS
@@ -279,6 +281,9 @@ class LLMEngine:
         self._pending: _PendingStep | None = None
         self._host_bufs: list[torch.Tensor] = []
         self._host_idx = 0
+        self._pin_i64: list[torch.Tensor | None] = [None, None]
+        self._pin_i32: list[torch.Tensor | None] = [None, None]
+        self._pin_idx = 0
         if self.async_scheduling and self.device.type == "cuda":
             self._host_bufs = [torch.empty(engine_config.max_num_seqs, dtype=torch.int64,
                                            pin_memory=True) for _ in range(2)]
@@ -753,7 +758,7 @@ class LLMEngine:
                  so: SchedulerOutput | bool) -> torch.Tensor:
         is_prefill = so if isinstance(so, bool) else so.is_prefill
         if self.graph_runner is not None and not is_prefill:
-            logits = self.graph_runner.run(input_ids, meta)
+            logits = self.graph_runner.run(input_ids, meta, clone_logits=False)
         elif self.piecewise_runner is not None:
             logits = self.piecewise_runner.run(input_ids, meta)
         else:
@@ -857,10 +862,16 @@ class LLMEngine:
         outputs: list[RequestOutput] = []
         if self._pending is not None:
             # Rows re-sampled by the step just launched keep their (new) pending_row.
-            keep = {id(r) for r in launched.sampled_reqs} if launched is not None else set()
+            pending = self._pending
+            if (launched is not None
+                    and len(launched.sampled_reqs) == len(pending.sampled_reqs)
+                    and all(a is b for a, b in zip(launched.sampled_reqs, pending.sampled_reqs))):
+                keep: set[int] | None = None  # every pending row was re-launched
+            else:
+                keep = {id(r) for r in launched.sampled_reqs} if launched is not None else set()
             t_res = time.perf_counter()
-            outputs = self._resolve(self._pending, keep)
-            prev = self._pending.trace
+            outputs = self._resolve(pending, keep)
+            prev = pending.trace
             if prev is not None and tr is not None:
                 prev.host_resolve_ms = (time.perf_counter() - t_res) * 1e3
                 tr.finish(prev)
@@ -869,14 +880,21 @@ class LLMEngine:
         self._pending = launched
         return outputs
 
-    def _resolve(self, pending: _PendingStep, keep: set[int]) -> list[RequestOutput]:
+    def _resolve(self, pending: _PendingStep, keep: set[int] | None) -> list[RequestOutput]:
         tokens = pending.tokens()
         so = pending.so
+        s_reqs = pending.sampled_reqs
+        if len(s_reqs) == len(so.scheduled):
+            if keep is not None:
+                for req in s_reqs:
+                    if id(req) not in keep:
+                        req.pending_row = None
+            return self._postprocess(so, tokens)
         sampled: list[int | None] = [None] * len(so.scheduled)
         by_id = {id(r): i for i, r in enumerate(so.scheduled)}
-        for req, tok in zip(pending.sampled_reqs, tokens, strict=True):
+        for req, tok in zip(s_reqs, tokens, strict=True):
             sampled[by_id[id(req)]] = tok
-            if id(req) not in keep:
+            if keep is not None and id(req) not in keep:
                 req.pending_row = None
         return self._postprocess(so, sampled)
 
@@ -919,36 +937,87 @@ class LLMEngine:
         bm = self.block_manager
         bs = self.config.block_size
         paged = self.config.attn_backend != "naive" or self.model_config.mla is not None
+        if not so.is_prefill:
+            b = len(reqs)
+            bm_tables = bm._tables if paged else None
+            seq_ids: list[int] = []
+            positions: list[int] = []
+            slots: list[int] = []
+            context_lens: list[int] = []
+            tables: list[list[int]] = []
+            tokens: list[int] = []
+            fill_rows: list[int] = []
+            fill_src: list[int] = []
+            all_pending_identity = b > 0
+            for idx_r, r in enumerate(reqs):
+                sid = r.seq_id
+                seq_ids.append(sid)
+                start = r.num_computed_tokens
+                positions.append(start)
+                context_lens.append(start + 1)
+                p_ids = r.prompt_token_ids
+                o_ids = r.output_token_ids
+                n_prompt = len(p_ids)
+                if start == n_prompt + len(o_ids):
+                    prow = r.pending_row
+                    assert prow is not None, (1, prow, r.request_id)
+                    if prow != idx_r:
+                        all_pending_identity = False
+                    fill_rows.append(idx_r)
+                    fill_src.append(prow)
+                    tokens.append(0)
+                else:
+                    all_pending_identity = False
+                    tokens.append(p_ids[start] if start < n_prompt else o_ids[start - n_prompt])
+                if paged:
+                    table = bm_tables[sid]  # type: ignore[index]
+                    tables.append(table)
+                    slots.append(table[start // bs] * bs + start % bs)
+            return StepPlan(
+                is_prefill=False, paged=paged, seq_ids=seq_ids, query_lens=[1] * b,
+                starts=positions, context_lens=context_lens, tokens=tokens, positions=positions,
+                slots=slots, cu=list(range(b + 1)), tables=tables, fill_rows=fill_rows,
+                fill_src=fill_src, logit_rows=[], pending_identity=all_pending_identity,
+            )
+
         seq_ids = [r.seq_id for r in reqs]
         starts = [r.num_computed_tokens for r in reqs]
-        tokens: list[int] = []
-        positions: list[int] = []
-        slots: list[int] = []
-        context_lens: list[int] = []
+        tokens = []
+        positions = []
+        slots = []
+        context_lens = []
         cu = [0]
-        tables: list[list[int]] = []
-        fill_rows: list[int] = []  # packed rows whose token is still on the device
-        fill_src: list[int] = []  # ... and its row in the pending step's sampled tensor
+        tables = []
+        fill_rows = []  # packed rows whose token is still on the device
+        fill_src = []  # ... and its row in the pending step's sampled tensor
         logit_rows: list[int] = []  # speculative: every row of a draft sequence
         any_drafts = False
         for r, start, qlen in zip(reqs, starts, so.query_lens, strict=True):
             end = start + qlen
-            known = r.all_token_ids
             if r.draft_tokens:  # the real last token followed by the guesses
-                known = known + r.draft_tokens
+                known = r.all_token_ids + r.draft_tokens
                 any_drafts = True
                 logit_rows.extend(range(len(tokens), len(tokens) + qlen))
-            else:
-                logit_rows.append(len(tokens) + qlen - 1)
-            if start == len(known):  # async: the token at `start` was sampled last step
-                assert qlen == 1 and r.pending_row is not None, (qlen, r.pending_row, r.request_id)
-                fill_rows.append(len(tokens))
-                fill_src.append(r.pending_row)
-                tokens.append(0)
-            else:
                 ids = known[start:end]
                 assert len(ids) == qlen, (len(ids), qlen, r.request_id)
                 tokens.extend(ids)
+            else:
+                logit_rows.append(len(tokens) + qlen - 1)
+                p_ids = r.prompt_token_ids
+                o_ids = r.output_token_ids
+                n_prompt = len(p_ids)
+                n_known = n_prompt + len(o_ids)
+                if start == n_known:  # async: the token at `start` was sampled last step
+                    assert qlen == 1 and r.pending_row is not None, (qlen, r.pending_row, r.request_id)
+                    fill_rows.append(len(tokens))
+                    fill_src.append(r.pending_row)
+                    tokens.append(0)
+                elif qlen == 1:
+                    tokens.append(p_ids[start] if start < n_prompt else o_ids[start - n_prompt])
+                else:
+                    ids = (p_ids[start:end] if end <= n_prompt else (p_ids + o_ids)[start:end])
+                    assert len(ids) == qlen, (len(ids), qlen, r.request_id)
+                    tokens.extend(ids)
             context_lens.append(end)
             cu.append(cu[-1] + qlen)
             if qlen == 1:
@@ -969,6 +1038,15 @@ class LLMEngine:
                         tokens=tokens, positions=positions, slots=slots, cu=cu, tables=tables,
                         fill_rows=fill_rows, fill_src=fill_src, logit_rows=logit_rows)
 
+    @staticmethod
+    def _get_pin_buf(bufs: list[torch.Tensor | None], slot: int, need: int,
+                     dtype: torch.dtype) -> torch.Tensor:
+        buf = bufs[slot]
+        if buf is None or buf.numel() < need:
+            buf = torch.empty(max(need, 4096), dtype=dtype, pin_memory=True)
+            bufs[slot] = buf
+        return buf[:need]
+
     def _materialize(self, plan: StepPlan) -> tuple[torch.Tensor, AttnMetadata]:
         """The plan's device tensors. Rows whose token is still on the device (`fill_rows`)
         are gathered from the pending step's sampled tensor on the driver; a worker leaves
@@ -978,29 +1056,96 @@ class LLMEngine:
         n, b = len(tokens), len(plan.seq_ids)
         dev = self.device
         pin = dev.type == "cuda"
-        # int64 block: [tokens | positions | slots | fill rows | fill sources | logit rows]
-        i64 = torch.tensor(tokens + positions + slots + fill_rows + fill_src + logit_rows,
-                           dtype=torch.int64, pin_memory=pin)
-        i64 = i64.to(dev, non_blocking=pin)
-        input_ids, pos = i64[:n], i64[n:2 * n]
-        o = 2 * n + len(slots)
-        if fill_rows:
-            m = len(fill_rows)
-            if self.tp.is_driver:
-                assert self._pending is not None
-                input_ids.index_copy_(0, i64[o:o + m],
-                                      self._pending.sampled_dev.index_select(0, i64[o + m:o + 2 * m]))
-            o += 2 * m
-        logit_indices = i64[o:o + len(logit_rows)] if logit_rows else None
-        # int32 block: [context_lens | cu_seqlens | block tables (padded with -1)]
         paged, tables, bs = plan.paged, plan.tables, self.config.block_size
+        fast_async_decode = plan.pending_identity and self.tp.is_driver and not logit_rows
+
+        # Pack BOTH int64 and int32 host staging buffers before launching H2D transfers so
+        # the GPU never stalls mid-step waiting for Python to build block tables.
+        if fast_async_decode:
+            n64 = n + len(slots)
+        else:
+            n64 = 2 * n + len(slots) + len(fill_rows) + len(fill_src) + len(logit_rows)
+
         max_blocks = max((len(t) for t in tables), default=0) if paged else 0
-        flat32 = plan.context_lens + plan.cu
+        n32 = 2 * b + 1 + (b * max_blocks if paged and max_blocks else 0)
+
+        if pin:
+            slot = self._pin_idx
+            self._pin_idx ^= 1
+            h64_t = self._get_pin_buf(self._pin_i64, slot, n64, torch.int64)
+            h32_t = self._get_pin_buf(self._pin_i32, slot, n32, torch.int32)
+            h64 = h64_t.numpy()
+            h32 = h32_t.numpy()
+        else:
+            h64 = np.empty(n64, dtype=np.int64)
+            h32 = np.empty(n32, dtype=np.int32)
+            h64_t = torch.from_numpy(h64)
+            h32_t = torch.from_numpy(h32)
+
+        if fast_async_decode:
+            h64[:n] = positions
+            if slots:
+                h64[n:n + len(slots)] = slots
+        else:
+            h64[:n] = tokens
+            h64[n:2 * n] = positions
+            o = 2 * n
+            if slots:
+                h64[o:o + len(slots)] = slots
+                o += len(slots)
+            if fill_rows:
+                m = len(fill_rows)
+                h64[o:o + m] = fill_rows
+                h64[o + m:o + 2 * m] = fill_src
+                o += 2 * m
+            if logit_rows:
+                h64[o:o + len(logit_rows)] = logit_rows
+
+        h32[:b] = plan.context_lens
+        h32[b:2 * b + 1] = plan.cu
+        decode_nonneg_bt = False
         if paged and max_blocks:
-            pad = [-1] * max_blocks
-            for t in tables:
-                flat32 += t if len(t) == max_blocks else t + pad[:max_blocks - len(t)]
-        i32 = torch.tensor(flat32, dtype=torch.int32, pin_memory=pin).to(dev, non_blocking=pin)
+            bt_view = h32[2 * b + 1:].reshape(b, max_blocks)
+            pad_val = 0 if not plan.is_prefill else -1
+            decode_nonneg_bt = not plan.is_prefill
+            if all(len(t) == max_blocks for t in tables):
+                bt_view[:] = tables
+            else:
+                bt_view.fill(pad_val)
+                for row_i, t in enumerate(tables):
+                    bt_view[row_i, :len(t)] = t
+
+        # Fire H2D copies back-to-back now that all host packing is finished.
+        i64 = h64_t.to(dev, non_blocking=pin) if dev.type != "cpu" else h64_t
+        i32 = h32_t.to(dev, non_blocking=pin) if dev.type != "cpu" else h32_t
+
+        pos_slot_2d: torch.Tensor | None = None
+        if fast_async_decode:
+            assert self._pending is not None
+            input_ids = self._pending.sampled_dev[:n]
+            if paged:
+                pos_slot_2d = i64.view(2, n)
+                pos = pos_slot_2d[0]
+                slot_mapping: torch.Tensor | None = pos_slot_2d[1]
+            else:
+                pos = i64[:n]
+                slot_mapping = None
+            logit_indices = None
+        else:
+            input_ids, pos = i64[:n], i64[n:2 * n]
+            slot_mapping = i64[2 * n:3 * n] if paged else None
+            if paged and not plan.is_prefill:
+                pos_slot_2d = i64[n:3 * n].view(2, n)
+            o = 2 * n + len(slots)
+            if fill_rows:
+                m = len(fill_rows)
+                if self.tp.is_driver:
+                    assert self._pending is not None
+                    input_ids.index_copy_(0, i64[o:o + m],
+                                          self._pending.sampled_dev.index_select(0, i64[o + m:o + 2 * m]))
+                o += 2 * m
+            logit_indices = i64[o:o + len(logit_rows)] if logit_rows else None
+
         meta = AttnMetadata(
             is_prefill=plan.is_prefill, seq_ids=plan.seq_ids, query_lens=list(plan.query_lens),
             context_lens=plan.context_lens, positions=pos,
@@ -1009,9 +1154,12 @@ class LLMEngine:
         )
         meta.context_lens_t = i32[:b]
         meta.logit_indices = logit_indices
+        meta.pos_slot_2d = pos_slot_2d
         if paged:
-            meta.slot_mapping = i64[2 * n:3 * n]
+            meta.slot_mapping = slot_mapping
             meta.block_tables = i32[2 * b + 1:2 * b + 1 + b * max_blocks].view(b, max_blocks)
+            if decode_nonneg_bt:
+                meta.block_tables_nonneg = meta.block_tables
             meta.block_size = bs
         return input_ids, meta
 
@@ -1020,6 +1168,8 @@ class LLMEngine:
         `sampled[i]` is None exactly where `so.prefill_complete[i]` is False. Detokenization
         for all sampled rows happens in one batched call."""
         now = time.perf_counter()
+        eos_ids = self.eos_token_ids
+        max_model_len = self.config.max_model_len
         emitted: list[tuple[Request, list[int], FinishReason | None]] = []
         for req, tok, qlen, done in zip(so.scheduled, sampled, so.query_lens, so.prefill_complete,
                                         strict=True):
@@ -1031,26 +1181,50 @@ class LLMEngine:
                 continue  # async: aborted, or ended by its previous token, after this launch
             if isinstance(tok, list):  # speculative: verify the drafts against the model's rows
                 new_tokens = self._verify_drafts(req, tok, qlen)
+                reason = None
+                kept: list[int] = []
+                for t in new_tokens:
+                    req.append_output(t)
+                    kept.append(t)
+                    reason = check_stop(req, t, eos_ids, max_model_len)
+                    if reason is not None:
+                        break
             else:
-                new_tokens = [tok]
-            reason = None
-            kept: list[int] = []
-            for t in new_tokens:
-                req.append_output(t)
-                kept.append(t)
-                reason = check_stop(req, t, self.eos_token_ids, self.config.max_model_len)
-                if reason is not None:
-                    break
+                out_ids = req.output_token_ids
+                out_ids.append(tok)
+                kept = [tok]
+                sp = req.sampling_params
+                if (tok in eos_ids and not sp.ignore_eos) or (sp.stop_token_ids and tok in sp.stop_token_ids):
+                    reason = FinishReason.STOP
+                elif len(out_ids) >= sp.max_tokens or len(req.prompt_token_ids) + len(out_ids) >= max_model_len:
+                    reason = FinishReason.LENGTH
+                else:
+                    reason = None
             if req.first_token_time is None:
                 req.first_token_time = now
             emitted.append((req, kept, reason))
         if not emitted:
             return []
+        if self.detok.tokenizer is None:
+            outputs: list[RequestOutput] = []
+            for req, toks, reason in emitted:
+                if reason is not None:
+                    self.scheduler.finish_request(req, reason)
+                    self.backend.free_sequence(req.seq_id)
+                    self._final_text[req.request_id] = ""
+                    while len(self._final_text) > FINAL_TEXT_KEEP:
+                        self._final_text.popitem(last=False)
+                outputs.append(RequestOutput(
+                    request_id=req.request_id, new_token_ids=toks,
+                    output_token_ids=list(req.output_token_ids), finished=reason is not None,
+                    finish_reason=reason, text_delta="",
+                    metrics=self._metrics(req) if reason is not None else {}))
+            return outputs
         deltas = self.detok.update_batch(
             [r.request_id for r, _, _ in emitted], [r.output_token_ids for r, _, _ in emitted],
             [r.sampling_params.stop for r, _, _ in emitted],
             finals=[reason is not None for _, _, reason in emitted])
-        outputs: list[RequestOutput] = []
+        outputs = []
         for (req, toks, reason), (text_delta, matched_stop) in zip(emitted, deltas, strict=True):
             if matched_stop is not None and reason is None:
                 reason = FinishReason.STOP

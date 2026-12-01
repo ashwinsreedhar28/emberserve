@@ -170,12 +170,16 @@ class BlockManager:
         when the last block is full. Returns ids of any newly allocated blocks."""
         table = self._tables[seq_id]
         cur = self._num_tokens[seq_id]
-        need = self.blocks_needed(cur + num_new_tokens) - len(table)
+        nxt = cur + num_new_tokens
+        if nxt <= len(table) * self.block_size:
+            self._num_tokens[seq_id] = nxt
+            return []
+        need = self.blocks_needed(nxt) - len(table)
         if need > self.num_free_blocks:
             raise OutOfBlocksError(f"need {need} blocks, have {self.num_free_blocks}")
-        new = [self._pop_free() for _ in range(max(need, 0))]
+        new = [self._pop_free() for _ in range(need)]
         table.extend(new)
-        self._num_tokens[seq_id] = cur + num_new_tokens
+        self._num_tokens[seq_id] = nxt
         return new
 
     def truncate(self, seq_id: int, num_tokens: int) -> list[int]:
