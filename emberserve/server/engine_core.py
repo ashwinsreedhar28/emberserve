@@ -55,6 +55,8 @@ class CoreRequest:
     prompt_token_ids: list[int]
     params: SamplingParams
     arrival_time: float
+    steering_profile: str | None = None
+    steer_start_pos: int = 0
 
 
 # Per-step output row: (request_id, token_id, finished, finish_reason value or None).
@@ -156,7 +158,8 @@ def _run_engine_core(spec: EngineSpec, cmd_conns: "Connection | list[Connection]
         info = {"eos_token_ids": sorted(engine.eos_token_ids), "boot_phases": boot,
                 "max_model_len": engine.config.max_model_len,
                 "vocab_size": engine.model_config.vocab_size, "pid": os.getpid(),
-                "api_workers": n_workers}
+                "api_workers": n_workers,
+                "steering_profiles": sorted(getattr(engine, "steering_profiles", ()))}
         for w in range(n_workers):
             send(w, ("ready", info))
         sched = engine.scheduler
@@ -166,7 +169,8 @@ def _run_engine_core(spec: EngineSpec, cmd_conns: "Connection | list[Connection]
             return {"num_running": sched.num_running, "num_waiting": sched.num_waiting,
                     "kv_blocks_total": st.num_blocks, "kv_blocks_free": st.num_free,
                     "kv_blocks_used": st.num_used, "kv_block_utilization": st.utilization,
-                    "spec_drafted": engine.spec_drafted, "spec_accepted": engine.spec_accepted}
+                    "spec_drafted": engine.spec_drafted, "spec_accepted": engine.spec_accepted,
+                    **engine.telemetry_metrics()}
 
         def handle(w: int, cmd: tuple) -> bool:
             """Apply one command from worker `w`; True means stop."""
@@ -179,8 +183,9 @@ def _run_engine_core(spec: EngineSpec, cmd_conns: "Connection | list[Connection]
                     send(w, ("failed", [req.request_id], f"duplicate request id {req.request_id!r}"))
                     return False
                 try:
+                    steering = engine.resolve_steering(req.steering_profile, req.steer_start_pos)
                     engine.add_request(req.request_id, req.prompt_token_ids, req.params,
-                                       arrival_time=req.arrival_time)
+                                       arrival_time=req.arrival_time, steering=steering)
                     owner[req.request_id] = w
                 except Exception as exc:  # noqa: BLE001 - reported per request
                     send(w, ("failed", [req.request_id], f"{type(exc).__name__}: {exc}"))

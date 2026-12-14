@@ -35,6 +35,8 @@ class _Stats:
         self.num_free = n
         self.num_used = 0
         self.utilization = 0.0
+        self.num_host_blocks = 0
+        self.prefix_cache = None
 
 
 class _BlockManager:
@@ -77,13 +79,52 @@ class FakeEngine:
         self.last_step_scheduled = False
         self.spec_drafted = 0
         self.spec_accepted = 0
+        self.host_cache = None
+        self.graph_runner = None
+        self.piecewise_runner = None
+        self.pd_transitions = 0
+        self.steering_profiles: dict = {}
         self.tp = get_tp()
         self._rng = random.Random(seed)
         self._next_step = time.perf_counter()
 
+    def validate_steering_profile(self, profile: str | None) -> None:
+        if profile is not None and profile not in self.steering_profiles:
+            raise ValueError(f"unknown steering_profile {profile!r}; loaded profiles: []")
+
+    def resolve_steering(self, profile: str | None, steer_start_pos: int = 0):  # noqa: ARG002
+        self.validate_steering_profile(profile)
+        return None
+
+    def telemetry_metrics(self) -> dict[str, int]:
+        return {
+            "kv_host_blocks_total": 0,
+            "kv_l2_blocks_cached": 0,
+            "prefix_cache_hits_total": 0,
+            "prefix_cache_misses_total": 0,
+            "prefix_cache_l2_hits_total": 0,
+            "prefix_cache_l2_spills_total": 0,
+            "prefix_cache_evictions_total": 0,
+            "prefix_cache_l2_evictions_total": 0,
+            "prefix_cache_compaction_reclaimed_total": 0,
+            "prefix_cache_sleeping_protected_total": 0,
+            "dag_compactions_detected_total": 0,
+            "dag_branches_detected_total": 0,
+            "l2_h2d_blocks_total": 0,
+            "l2_d2h_blocks_total": 0,
+            "l2_h2d_bytes_total": 0,
+            "l2_d2h_bytes_total": 0,
+            "l2_pipelined_steps_total": 0,
+            "l2_bulk_steps_total": 0,
+            "pd_transitions_total": 0,
+            "graph_captures_total": 0,
+            "graph_replays_total": 0,
+            "steering_profiles_loaded": len(self.steering_profiles),
+        }
+
     # ---- request API (what engine_core calls) --------------------------------------------
     def add_request(self, request_id: str, prompt_ids: list[int], params: SamplingParams,
-                    arrival_time: float | None = None) -> None:
+                    arrival_time: float | None = None, steering=None) -> None:  # noqa: ARG002
         self.scheduler.waiting.append(_Fake(request_id, len(prompt_ids), params,
                                             arrival_time or time.perf_counter()))
 

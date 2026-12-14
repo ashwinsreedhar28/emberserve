@@ -19,9 +19,13 @@ Bridges prefix-shared multi-branch KV caching with representation-space interven
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import re
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -164,12 +168,14 @@ class SubspaceSteeringSpec:
         steer_start_pos: int = 0,
         label: str = "",
         capture_diagnostics: bool = False,
+        on_record: Callable[[int, Tensor, Tensor], None] | None = None,
     ) -> None:
         if int(steer_start_pos) < 0:
             raise ValueError(f"steer_start_pos must be >= 0, got {steer_start_pos}")
         self.steer_start_pos = int(steer_start_pos)
         self.label = str(label)
         self.capture_diagnostics = bool(capture_diagnostics)
+        self._on_record = on_record
         clean_layers: dict[int, LayerSteering] = {}
         for k, v in sorted(layers.items(), key=lambda item: int(item[0])):
             li = int(k)
@@ -205,6 +211,8 @@ class SubspaceSteeringSpec:
             xa = x_after.detach().to(device="cpu", dtype=torch.float32).clone()
         self._captured_before.setdefault(layer_idx, []).append(xb)
         self._captured_after.setdefault(layer_idx, []).append(xa)
+        if self._on_record is not None:
+            self._on_record(layer_idx, xb, xa)
 
     def captured_activations(self) -> tuple[dict[int, Tensor], dict[int, Tensor]]:
         before = {k: torch.cat(v, dim=0) for k, v in sorted(self._captured_before.items()) if v}
@@ -845,10 +853,147 @@ def compute_svreg_profile(
     }
 
 
+_FALLBACK_KEY_RE = re.compile(r"^(?P<profile>.+)\.layer\.(?P<layer>\d+)\.(?P<kind>basis|vector)$")
+_FORBIDDEN_PICKLE_EXTS = {".pkl", ".pickle", ".pt", ".pth", ".bin"}
+
+
+def _check_safetensors_path(path: str | os.PathLike[str]) -> Path:
+    p = Path(path)
+    if p.suffix.lower() in _FORBIDDEN_PICKLE_EXTS:
+        raise ValueError(
+            f"pickle/torch-archive steering profile {p.name!r} is forbidden; use .safetensors"
+        )
+    return p
+
+
+def save_steering_profiles_safetensors(
+    path: str | os.PathLike[str],
+    profiles: Mapping[str, Mapping[int, LayerSteering]],
+    *,
+    extra_metadata: Mapping[str, str] | None = None,
+) -> Path:
+    """Serialize named per-layer `LayerSteering` profiles into one zero-pickle `.safetensors` file."""
+    from safetensors.torch import save_file
+
+    out_path = _check_safetensors_path(path)
+    if not profiles:
+        raise ValueError("profiles mapping must be non-empty")
+
+    tensors: dict[str, Tensor] = {}
+    manifest_profiles: dict[str, Any] = {}
+    with torch.inference_mode(False):
+        for p_idx, (profile_name, layer_map) in enumerate(sorted(profiles.items())):
+            name = str(profile_name).strip()
+            if not name:
+                raise ValueError("steering profile name must be non-empty")
+            if not layer_map:
+                raise ValueError(f"steering profile {name!r} has no layers")
+            layers_meta: dict[str, Any] = {}
+            for raw_layer, ls in sorted(layer_map.items(), key=lambda kv: int(kv[0])):
+                li = int(raw_layer)
+                if li < 0:
+                    raise ValueError(f"layer index must be >= 0, got {li}")
+                b_key: str | None = None
+                v_key: str | None = None
+                if ls.basis_f64 is not None:
+                    b_key = f"p{p_idx}.layer.{li}.basis"
+                    tensors[b_key] = torch.from_numpy(np.array(ls.basis_f64, dtype=np.float64, copy=True))
+                if ls.vector_f64 is not None:
+                    v_key = f"p{p_idx}.layer.{li}.vector"
+                    tensors[v_key] = torch.from_numpy(np.array(ls.vector_f64, dtype=np.float64, copy=True))
+                if b_key is None and v_key is None:
+                    raise ValueError(f"profile {name!r} layer {li} has neither basis nor vector")
+                layers_meta[str(li)] = {
+                    "beta": float(ls.beta),
+                    "alpha": float(ls.alpha),
+                    "basis_key": b_key,
+                    "vector_key": v_key,
+                }
+            manifest_profiles[name] = {"layers": layers_meta}
+
+    meta: dict[str, str] = {
+        "emberserve_steering_v1": json.dumps(
+            {"schema": "emberserve_steering_v1", "profiles": manifest_profiles},
+            sort_keys=True,
+        )
+    }
+    if extra_metadata:
+        for k, v in extra_metadata.items():
+            if k != "emberserve_steering_v1":
+                meta[str(k)] = str(v)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(out_path), metadata=meta)
+    return out_path
+
+
+def load_steering_profiles_safetensors(
+    path: str | os.PathLike[str],
+) -> dict[str, dict[int, LayerSteering]]:
+    """Load named per-layer `LayerSteering` profiles from a zero-pickle `.safetensors` file."""
+    from safetensors import safe_open
+
+    in_path = _check_safetensors_path(path)
+    if not in_path.is_file():
+        raise FileNotFoundError(f"steering profiles file not found: {in_path}")
+
+    out: dict[str, dict[int, LayerSteering]] = {}
+    with torch.inference_mode(False), safe_open(str(in_path), framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+        raw_manifest = meta.get("emberserve_steering_v1")
+        if raw_manifest:
+            parsed = json.loads(raw_manifest)
+            prof_map = parsed.get("profiles", {})
+            for prof_name, p_entry in prof_map.items():
+                layers_dict: dict[int, LayerSteering] = {}
+                for li_str, l_entry in p_entry.get("layers", {}).items():
+                    li = int(li_str)
+                    b_key = l_entry.get("basis_key")
+                    v_key = l_entry.get("vector_key")
+                    basis = f.get_tensor(b_key) if b_key else None
+                    vector = f.get_tensor(v_key) if v_key else None
+                    layers_dict[li] = LayerSteering(
+                        basis=basis,
+                        beta=float(l_entry.get("beta", 1.0)),
+                        vector=vector,
+                        alpha=float(l_entry.get("alpha", 1.0)),
+                    )
+                if layers_dict:
+                    out[str(prof_name)] = layers_dict
+            return out
+
+        grouped: dict[str, dict[int, dict[str, Tensor]]] = {}
+        for tkey in f.keys():
+            m = _FALLBACK_KEY_RE.match(tkey)
+            if m is None:
+                raise ValueError(
+                    f"unrecognized steering tensor key {tkey!r} (expected '<profile>.layer.<L>.basis|vector')"
+                )
+            prof = m.group("profile")
+            li = int(m.group("layer"))
+            kind = m.group("kind")
+            grouped.setdefault(prof, {}).setdefault(li, {})[kind] = f.get_tensor(tkey)
+
+        for prof_name, by_layer in sorted(grouped.items()):
+            layers_dict = {}
+            for li, parts in sorted(by_layer.items()):
+                beta = float(meta.get(f"{prof_name}.layer.{li}.beta", "1.0"))
+                alpha = float(meta.get(f"{prof_name}.layer.{li}.alpha", "1.0"))
+                layers_dict[li] = LayerSteering(
+                    basis=parts.get("basis"),
+                    beta=beta,
+                    vector=parts.get("vector"),
+                    alpha=alpha,
+                )
+            out[prof_name] = layers_dict
+    return out
+
+
 __all__ = [
     "BatchSteeringPlan",
     "LayerSteering",
     "SubspaceSteeringSpec",
     "compute_svreg_profile",
+    "load_steering_profiles_safetensors",
     "orthonormal_basis_f64",
+    "save_steering_profiles_safetensors",
 ]

@@ -237,6 +237,96 @@
         "beetbox_beets_pr3831",
         "beetbox_beets_pr3995"
       ]
+    },
+    "openai/gsm8k": {
+      "hf_repo": "openai/gsm8k",
+      "commit_sha": "740312add88f781978c0658806c59bc2815b9866",
+      "license": "mit",
+      "gated": false,
+      "anonymous_http_status": 200,
+      "local_root": "/Users/ashwinsreedhar/development/warmtier/data/gsm8k",
+      "schema_invariants": {
+        "row_id_format": "<split>:<4-digit-zero-padded-row-index>",
+        "fields": [
+          "question",
+          "answer"
+        ],
+        "gold_answer_extraction": "final line matching '#### <number>' with commas stripped",
+        "eight_gram_cal_eval_overlap_count": 0
+      },
+      "files": [
+        {
+          "path": "main/train-00000-of-00001.parquet",
+          "size_bytes": 2306545,
+          "sha256": "ea82612ea9582142387730c793eb67d3b12849002bc0b7fa6f8efafa7351419d"
+        },
+        {
+          "path": "main/test-00000-of-00001.parquet",
+          "size_bytes": 419088,
+          "sha256": "ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59"
+        }
+      ],
+      "split_group_separator": ":",
+      "calibration_instance_ids": [
+        "train:0000",
+        "train:0001",
+        "train:0002",
+        "train:0003",
+        "train:0004",
+        "train:0005",
+        "train:0006",
+        "train:0007",
+        "train:0008",
+        "train:0009",
+        "train:0010",
+        "train:0011",
+        "train:0012",
+        "train:0013",
+        "train:0014",
+        "train:0015",
+        "train:0016",
+        "train:0017",
+        "train:0018",
+        "train:0019",
+        "train:0020",
+        "train:0021",
+        "train:0022",
+        "train:0023"
+      ],
+      "evaluation_instance_ids": [
+        "test:0000",
+        "test:0001",
+        "test:0002",
+        "test:0003",
+        "test:0004",
+        "test:0005",
+        "test:0006",
+        "test:0007",
+        "test:0008",
+        "test:0009",
+        "test:0010",
+        "test:0011",
+        "test:0012",
+        "test:0013",
+        "test:0014",
+        "test:0015",
+        "test:0016",
+        "test:0017",
+        "test:0018",
+        "test:0019",
+        "test:0020",
+        "test:0021",
+        "test:0022",
+        "test:0023",
+        "test:0024",
+        "test:0025",
+        "test:0026",
+        "test:0027",
+        "test:0028",
+        "test:0029",
+        "test:0030",
+        "test:0031"
+      ]
     }
   },
   "statistical_invariants": {

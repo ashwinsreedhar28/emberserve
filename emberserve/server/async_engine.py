@@ -67,6 +67,8 @@ class _Add:
     params: SamplingParams
     metadata: dict | None
     arrival_time: float
+    steering_profile: str | None = None
+    steer_start_pos: int = 0
 
 
 @dataclass(frozen=True)
@@ -140,6 +142,32 @@ class SharedCounters:
         return _Counters(**vals)
 
 
+_TELEMETRY_KEYS: tuple[str, ...] = (
+    "kv_host_blocks_total",
+    "kv_l2_blocks_cached",
+    "prefix_cache_hits_total",
+    "prefix_cache_misses_total",
+    "prefix_cache_l2_hits_total",
+    "prefix_cache_l2_spills_total",
+    "prefix_cache_evictions_total",
+    "prefix_cache_l2_evictions_total",
+    "prefix_cache_compaction_reclaimed_total",
+    "prefix_cache_sleeping_protected_total",
+    "dag_compactions_detected_total",
+    "dag_branches_detected_total",
+    "l2_h2d_blocks_total",
+    "l2_d2h_blocks_total",
+    "l2_h2d_bytes_total",
+    "l2_d2h_bytes_total",
+    "l2_pipelined_steps_total",
+    "l2_bulk_steps_total",
+    "pd_transitions_total",
+    "graph_captures_total",
+    "graph_replays_total",
+    "steering_profiles_loaded",
+)
+
+
 @dataclass(frozen=True)
 class _Snapshot:
     """Scheduler/KV state captured by the worker; read from any thread."""
@@ -147,6 +175,7 @@ class _Snapshot:
     kv: BlockManagerStats
     num_running: int
     num_waiting: int
+    telemetry: dict[str, int] = field(default_factory=dict)
 
 
 class AsyncLLMEngine:
@@ -193,28 +222,59 @@ class AsyncLLMEngine:
         self._fail_all(EngineNotRunningError("engine stopped"))
 
     # ---- request API -----------------------------------------------------------------------
+    def validate_steering_profile(self, profile: str | None) -> None:
+        self.engine.validate_steering_profile(profile)
+
     async def generate(self, request_id: str, prompt: str | list[int],
                        sampling_params: SamplingParams,
-                       metadata: dict | None = None) -> AsyncIterator[RequestOutput]:
+                       metadata: dict | None = None,
+                       *,
+                       steering_profile: str | None = None,
+                       steer_start_pos: int = 0) -> AsyncIterator[RequestOutput]:
         """Stream the engine's outputs for one request until it finishes.
 
         Closing the iterator early (consumer cancelled, client gone) aborts the request in
         the engine so its KV blocks are freed. Engine-side failures are raised here.
         """
-        async for item in _items(self.generate_batches(request_id, prompt, sampling_params, metadata)):
+        async for item in _items(
+            self.generate_batches(
+                request_id,
+                prompt,
+                sampling_params,
+                metadata,
+                steering_profile=steering_profile,
+                steer_start_pos=steer_start_pos,
+            )
+        ):
             yield item
 
     async def generate_batches(self, request_id: str, prompt: str | list[int],
                                sampling_params: SamplingParams,
-                               metadata: dict | None = None) -> AsyncIterator[list[RequestOutput]]:
+                               metadata: dict | None = None,
+                               *,
+                               steering_profile: str | None = None,
+                               steer_start_pos: int = 0) -> AsyncIterator[list[RequestOutput]]:
         """`generate`, one list per wake-up: every output queued for the request by then."""
         if not self.is_running:
             raise EngineNotRunningError("engine is not running")
         if request_id in self._streams:
             raise ValueError(f"duplicate request_id {request_id!r}")
+        if int(steer_start_pos) < 0:
+            raise ValueError(f"steer_start_pos must be >= 0, got {steer_start_pos}")
+        self.validate_steering_profile(steering_profile)
         stream: asyncio.Queue[RequestOutput | BaseException] = asyncio.Queue()
         self._streams[request_id] = stream
-        self._submit(_Add(request_id, prompt, sampling_params, metadata, time.perf_counter()))
+        self._submit(
+            _Add(
+                request_id,
+                prompt,
+                sampling_params,
+                metadata,
+                time.perf_counter(),
+                steering_profile=steering_profile,
+                steer_start_pos=int(steer_start_pos),
+            )
+        )
         finished = False
         try:
             async for batch in _drain_batches(stream):
@@ -247,6 +307,7 @@ class AsyncLLMEngine:
             "kv_block_utilization": snap.kv.utilization,
             "spec_drafted_total": self.engine.spec_drafted,
             "spec_accepted_total": self.engine.spec_accepted,
+            **{k: int(snap.telemetry.get(k, 0)) for k in _TELEMETRY_KEYS},
             **c.latency_metrics(),
         }
 
@@ -280,7 +341,12 @@ class AsyncLLMEngine:
 
     def _take_snapshot(self) -> _Snapshot:
         sched = self.engine.scheduler
-        return _Snapshot(self.engine.block_manager.stats(), sched.num_running, sched.num_waiting)
+        return _Snapshot(
+            self.engine.block_manager.stats(),
+            sched.num_running,
+            sched.num_waiting,
+            self.engine.telemetry_metrics(),
+        )
 
     def _run(self) -> None:
         try:
@@ -304,9 +370,13 @@ class AsyncLLMEngine:
                 return
             if isinstance(cmd, _Add):
                 try:
+                    steering = self.engine.resolve_steering(
+                        cmd.steering_profile, cmd.steer_start_pos
+                    )
                     req = self.engine.add_request(cmd.request_id, cmd.prompt, cmd.params,
                                                   arrival_time=cmd.arrival_time,
-                                                  metadata=cmd.metadata)
+                                                  metadata=cmd.metadata,
+                                                  steering=steering)
                 except Exception as exc:  # engine-side validation (empty / too long prompt)
                     self._post(self._fail, [cmd.request_id], exc)
                 else:
@@ -435,21 +505,48 @@ class AsyncEngineCoreClient:
         self._post(self._fail_all, EngineNotRunningError("engine stopped"))
 
     # ---- request API -------------------------------------------------------------------------
+    def validate_steering_profile(self, profile: str | None) -> None:
+        if profile is None:
+            return
+        avail = list(self.core.info.get("steering_profiles", ()))
+        if profile not in avail:
+            raise ValueError(
+                f"unknown steering_profile {profile!r}; loaded profiles: {avail}"
+            )
+
     async def generate(self, request_id: str, prompt: str | list[int],
                        sampling_params: SamplingParams,
-                       metadata: dict | None = None) -> AsyncIterator[RequestOutput]:
-        async for item in _items(self.generate_batches(request_id, prompt, sampling_params, metadata)):
+                       metadata: dict | None = None,
+                       *,
+                       steering_profile: str | None = None,
+                       steer_start_pos: int = 0) -> AsyncIterator[RequestOutput]:
+        async for item in _items(
+            self.generate_batches(
+                request_id,
+                prompt,
+                sampling_params,
+                metadata,
+                steering_profile=steering_profile,
+                steer_start_pos=steer_start_pos,
+            )
+        ):
             yield item
 
     async def generate_batches(self, request_id: str, prompt: str | list[int],
                                sampling_params: SamplingParams,
-                               metadata: dict | None = None) -> AsyncIterator[list[RequestOutput]]:
+                               metadata: dict | None = None,
+                               *,
+                               steering_profile: str | None = None,
+                               steer_start_pos: int = 0) -> AsyncIterator[list[RequestOutput]]:
         from emberserve.server.engine_core import CoreRequest
 
         if not self.is_running:
             raise EngineNotRunningError("engine is not running")
         if request_id in self._streams:
             raise ValueError(f"duplicate request_id {request_id!r}")
+        if int(steer_start_pos) < 0:
+            raise ValueError(f"steer_start_pos must be >= 0, got {steer_start_pos}")
+        self.validate_steering_profile(steering_profile)
         if isinstance(prompt, str):
             if self.tokenizer is None:
                 raise ValueError("engine has no tokenizer; pass prompt token ids")
@@ -465,7 +562,19 @@ class AsyncEngineCoreClient:
         self._counters.requests_received += 1
         self._counters.prompt_tokens += len(prompt_ids)
         self._publish()
-        self.core.send(("add", CoreRequest(request_id, prompt_ids, sampling_params, now)))
+        self.core.send(
+            (
+                "add",
+                CoreRequest(
+                    request_id,
+                    prompt_ids,
+                    sampling_params,
+                    now,
+                    steering_profile=steering_profile,
+                    steer_start_pos=int(steer_start_pos),
+                ),
+            )
+        )
         finished = False
         try:
             async for batch in _drain_batches(stream):
@@ -520,6 +629,7 @@ class AsyncEngineCoreClient:
             "kv_block_utilization": snap["kv_block_utilization"],
             "spec_drafted_total": int(snap.get("spec_drafted", 0)),
             "spec_accepted_total": int(snap.get("spec_accepted", 0)),
+            **{k: int(snap.get(k, 0)) for k in _TELEMETRY_KEYS},
             **c.latency_metrics(),
         }
 

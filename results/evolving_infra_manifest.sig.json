@@ -2,13 +2,13 @@
   "payload": {
     "schema_version": "1.0",
     "algorithm": "Ed25519+SHA-256",
-    "generated_at_utc": "2026-12-14T20:27:11.471901+00:00",
+    "generated_at_utc": "2026-12-14T21:15:52.025414+00:00",
     "zero_pickle_verified": true,
     "files": [
       {
         "path": "REPRODUCIBILITY_LOCK.json",
-        "bytes": 9260,
-        "sha256": "ee8d7aeb1daee4222c9c9c58cf4e9e73c6ce79b5841d5ad4717b0c8e43bfef4b"
+        "bytes": 11601,
+        "sha256": "ef251597e8937f6042fb09fef479ea90b6420e5bbd06a08623dcb27b72c399db"
       },
       {
         "path": "results/evolving_infra_h100_engine_l2_7b.json",
@@ -31,9 +31,24 @@
         "sha256": "7b28d2319647c79561fce142e1340ab603121cf1aee808a4e949e280b397340f"
       },
       {
+        "path": "results/evolving_infra_h100_http_agent_replay_7b.json",
+        "bytes": 17088,
+        "sha256": "3035f035bfc3b20a2a6c1595fde5ecfb7d1740647ceea6a33e62e2590b42c811"
+      },
+      {
+        "path": "results/evolving_infra_h100_http_steering_gsm8k_7b.json",
+        "bytes": 12498,
+        "sha256": "18c2f27af6f7e776c8c8184bf49e441704a3e6531d28b8d8a921e6aee0cee606"
+      },
+      {
         "path": "results/evolving_infra_h100_mla_l2_moonlight16b.json",
         "bytes": 30061,
         "sha256": "a52cfebc94b57e6de12e1ae4d1e829296a60a3a8cd04f624e0c16eeac01109ef"
+      },
+      {
+        "path": "results/evolving_infra_h100_moe_aware_crossover_7b.json",
+        "bytes": 20243,
+        "sha256": "12c231af9fde975193b3b65e49a086ea9f00f38a2f7d4f284c1000a268e0355f"
       },
       {
         "path": "results/evolving_infra_h100_nsys_overlap_7b_ctx16k_fp16.json",
@@ -97,7 +112,7 @@
       }
     ]
   },
-  "canonical_payload_sha256": "f798733943904cd7b3370200c132e066d719e6e4293050966f1ae90da801b7c4",
-  "public_key_ed25519_b64": "/2Re1p1jNDTu/ZIwn7tfMxSylbnPpyGHp+k97FApYTQ=",
-  "signature_ed25519_b64": "YgNKpdnqoIA3wIKwt+6Fkyq7e6KoGDmoOUk2oUyWJpLpvysDldy4iRJDXIkw5pZxC4nIXC1ryY8Djx+p1wifCQ=="
+  "canonical_payload_sha256": "6f0d44d2bafccb10b8b27886bb07fa94f94bbdbad2cd22105d3a246f97ac002a",
+  "public_key_ed25519_b64": "KMy9kbMNPmifUEN/9BwSYCLjZvfP3YkEZv0IBQSBUXw=",
+  "signature_ed25519_b64": "ppsI/rOyZprGfBNYnWq1YZM1osUGLf8Qdj1gQjN3bm7YrxyqGN8TlPJAOAKdnCnuajQHyJJiH2JopUbH1M6lBw=="
 }

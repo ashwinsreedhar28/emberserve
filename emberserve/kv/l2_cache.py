@@ -733,24 +733,29 @@ class HostKVCache:
         step_tokens: int,
         *,
         min_compute_tokens: int = 256,
-        min_h2d_bytes: int = 128 * 1024 * 1024,
+        min_h2d_bytes: int | None = None,
     ) -> bool:
         """Decide whether per-layer event-pipelined H2D beats single-event bulk upfront H2D.
 
         Per-layer stream-event pipelining pays `num_layers` cross-stream event waits (~0.8 ms
-        across 27-28 layers). When `step_tokens >= min_compute_tokens` (compute-bound GEMM +
-        attention regime) or the total H2D payload is `>= min_h2d_bytes` (>=128 MiB, >=2.3 ms
-        of PCIe Gen5 x16 DMA), overlapping layer `l + 1` H2D with layer `l` compute hides more
-        transfer latency than the per-layer barrier costs. Below both thresholds (compact L2
-        wakes such as <=4K MLA latents or <=2K GQA blocks with small query lengths), single-event
-        bulk upfront H2D avoids per-layer event synchronization overhead.
+        across 27-28 layers). On dense GQA models (`config.moe is None`, ~5 kernels/layer),
+        overlapping layer `l + 1` H2D with layer `l` compute wins once the H2D payload is
+        `>= 48 MiB` (covering `>= 2K` context wakes in both FP16 and FP8). On sparse MoE + MLA
+        models (`config.moe is not None`, higher per-layer kernel launch density and compact
+        576-dim latents), single-event bulk upfront H2D avoids event/dispatch contention up to
+        `128 MiB`, above which (or when `step_tokens >= min_compute_tokens`) pipelining wins.
         """
         if n_blocks <= 0 or self.num_layers <= 1:
             return False
         if step_tokens >= min_compute_tokens:
             return True
+        threshold = (
+            min_h2d_bytes
+            if min_h2d_bytes is not None
+            else ((128 * 1024 * 1024) if self.config.moe is not None else (48 * 1024 * 1024))
+        )
         h2d_bytes = n_blocks * self.bytes_per_block_all_layers()
-        return h2d_bytes >= min_h2d_bytes
+        return h2d_bytes >= threshold
 
     def resolve_pipelined(
         self,

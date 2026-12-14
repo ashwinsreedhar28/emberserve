@@ -23,6 +23,22 @@ def _add_engine_args(p: argparse.ArgumentParser) -> None:
                         "512 tightens the TPOT tail at saturation for ~6%% throughput at 7B)")
     p.add_argument("--max-model-len", type=int, default=4096)
     p.add_argument("--enable-prefix-caching", action="store_true")
+    p.add_argument("--num-host-blocks", type=int, default=0,
+                   help="pinned Host-DRAM L2 KV cache blocks (>0 enables two-tier L1 HBM + L2 Host DRAM "
+                        "prefix caching with async H2D prefetch and D2H eviction spills)")
+    p.add_argument("--host-kv-dtype", choices=["auto", "fp16", "bf16", "fp32", "fp8"], default="auto",
+                   help="storage dtype for L2 Host-DRAM KV blocks ('auto' matches L1 dtype; 'fp8' uses "
+                        "channel-centered float8_e4m3fn + 16-bit mean/scales)")
+    p.add_argument("--layer-pipelined-prefetch", choices=["auto", "true", "false"], default="auto",
+                   help="L2->L1 H2D restore schedule: 'auto' (MoE-aware >=48 MiB dense / >=128 MiB MoE "
+                        "or >=256 step tokens), 'true' (always per-layer event-pipelined), or 'false' "
+                        "(always single-event bulk upfront)")
+    p.add_argument("--enable-dag-eviction", action="store_true",
+                   help="enable stateless winnowed-anchor LineageDAG compaction reclamation and "
+                        "sleeping-branch L2 protection")
+    p.add_argument("--steering-profiles", default=None,
+                   help="path to a .safetensors bundle of named activation steering profiles exposed "
+                        "via OpenAI request field 'steering_profile'")
     p.add_argument("--enable-cuda-graphs", action="store_true")
     p.add_argument("--piecewise-cuda-graphs", dest="piecewise_cuda_graphs", action="store_true",
                    default=None,
@@ -111,13 +127,27 @@ def engine_config_from_args(args: argparse.Namespace) -> "EngineConfig":  # noqa
     async_sched = args.async_scheduling
     if async_sched is None:
         async_sched = cuda
+    raw_pipe = getattr(args, "layer_pipelined_prefetch", "auto")
+    if isinstance(raw_pipe, str):
+        low_pipe = raw_pipe.strip().lower()
+        pipelined: bool | str = True if low_pipe == "true" else (False if low_pipe == "false" else "auto")
+    else:
+        pipelined = bool(raw_pipe)
+    num_host_blocks = int(getattr(args, "num_host_blocks", 0) or 0)
+    enable_dag = bool(getattr(args, "enable_dag_eviction", False))
+    enable_prefix = bool(args.enable_prefix_caching or num_host_blocks > 0 or enable_dag)
     return EngineConfig(model_dir=args.model, device=args.device,
                         dtype=EngineConfig.dtype_from_str(args.dtype),
                         block_size=args.block_size, num_gpu_blocks=args.num_blocks,
                         max_num_seqs=args.max_num_seqs,
                         max_num_batched_tokens=budget,
                         max_model_len=args.max_model_len, attn_backend=args.attn_backend,
-                        enable_prefix_caching=args.enable_prefix_caching,
+                        enable_prefix_caching=enable_prefix,
+                        num_host_blocks=num_host_blocks,
+                        host_kv_dtype=str(getattr(args, "host_kv_dtype", "auto") or "auto"),
+                        layer_pipelined_prefetch=pipelined,
+                        enable_dag_eviction=enable_dag,
+                        steering_profiles_path=getattr(args, "steering_profiles", None),
                         enable_cuda_graphs=args.enable_cuda_graphs,
                         piecewise_cuda_graphs=bool(piecewise),
                         piecewise_bucket_step=int(getattr(args, "piecewise_bucket_step", 0) or 0),

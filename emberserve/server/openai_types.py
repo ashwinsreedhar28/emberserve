@@ -31,6 +31,8 @@ class SamplingFields(BaseModel):
     seed: int | None = None
     repetition_penalty: float = Field(default=1.0, gt=0.0)
     ignore_eos: bool = False
+    steering_profile: str | None = None
+    steer_start_pos: int = Field(default=0, ge=0)
 
     @field_validator("top_k")
     @classmethod
@@ -72,6 +74,7 @@ class ChatMessage(BaseModel):
 
 class ChatCompletionRequest(SamplingFields):
     messages: list[ChatMessage] = Field(min_length=1)
+    steer_start_message_idx: int | None = Field(default=None, ge=0)
 
 
 def to_sampling_params(req: SamplingFields) -> SamplingParams:

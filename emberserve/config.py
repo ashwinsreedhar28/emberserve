@@ -282,13 +282,16 @@ class EngineConfig:
     host_kv_dtype: str = "auto"
     # Overlap layer `l + 1` H2D KV restore on `kv_prefetch_stream` with layer `l` compute:
     # True = always per-layer event-pipelined, False = single-event bulk upfront H2D,
-    # "auto" = adaptive crossover (pipelined on compute-rich steps >=256 tokens or >=800 MiB
-    # non-FP8 transfers; single-event bulk upfront on small-query steps to avoid per-layer
-    # stream-wait and HBM dequant contention).
+    # "auto" = MoE-aware adaptive crossover (pipelined on compute-rich steps >=256 tokens or
+    # H2D payloads >=48 MiB for dense GQA / >=128 MiB for MoE; single-event bulk upfront below).
     layer_pipelined_prefetch: bool | str = "auto"
     # Stateless rolling chunk-hash DAG lineage inference for mid-turn compaction reclamation
     # and sleeping sub-agent/tool branch protection in L1/L2 eviction.
     enable_dag_eviction: bool = False
+    # Optional `.safetensors` steering profile bundle loaded at engine startup (`steering.py`).
+    steering_profiles_path: str | None = None
+    # Optional diagnostic capture of steered residual activations for `compute_svreg_profile`.
+    capture_steering_diagnostics: bool = False
     enable_cuda_graphs: bool = False
     # Piecewise CUDA graphs for the steps the full-step graph cannot take (prefill and
     # mixed chunked-prefill steps): every layer's projections/norms/MLP replay from graphs

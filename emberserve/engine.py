@@ -42,7 +42,13 @@ from emberserve.model.weights import load_model
 from emberserve.sampling import Sampler, check_stop
 from emberserve.sched.request import FinishReason, Request, RequestOutput, SamplingParams
 from emberserve.sched.scheduler import Scheduler, SchedulerOutput
-from emberserve.steering import BatchSteeringPlan, SubspaceSteeringSpec
+from emberserve.steering import (
+    BatchSteeringPlan,
+    LayerSteering,
+    SubspaceSteeringSpec,
+    compute_svreg_profile,
+    load_steering_profiles_safetensors,
+)
 from emberserve.tokenizer import IncrementalDetokenizer, Tokenizer, has_tokenizer
 
 
@@ -300,6 +306,14 @@ class LLMEngine:
         self._last_step_was_prefill: bool | None = None
         self._active_pipelined_prefetch = False
         self._staged_step_tokens = 0
+        # Named activation steering profiles loaded from `.safetensors` (`--steering-profiles`).
+        self.steering_profiles: dict[str, dict[int, LayerSteering]] = {}
+        if engine_config.steering_profiles_path:
+            self.steering_profiles = load_steering_profiles_safetensors(
+                engine_config.steering_profiles_path
+            )
+        self._profile_captured_before: dict[str, dict[int, list[torch.Tensor]]] = {}
+        self._profile_captured_after: dict[str, dict[int, list[torch.Tensor]]] = {}
         # Async scheduling state: the launched-but-unread step, and two pinned host
         # buffers its tokens land in (alternating, so a buffer is never overwritten before
         # the step that filled it has been resolved).
@@ -629,6 +643,120 @@ class LLMEngine:
                 )
                 tpdist.broadcast_tensor(input_ids)
                 self._forward(input_ids, meta, plan.is_prefill)
+
+    # ---- steering profiles & telemetry ----------------------------------------------
+    def validate_steering_profile(self, profile: str | None) -> None:
+        if profile is None:
+            return
+        if self.tp.size > 1:
+            raise ValueError(
+                "per-request activation steering currently requires tensor_parallel_size=1"
+            )
+        if profile not in self.steering_profiles:
+            avail = sorted(self.steering_profiles)
+            raise ValueError(
+                f"unknown steering_profile {profile!r}; loaded profiles: {avail}"
+            )
+
+    def resolve_steering(
+        self, profile: str | None, steer_start_pos: int = 0
+    ) -> SubspaceSteeringSpec | None:
+        if profile is None:
+            return None
+        self.validate_steering_profile(profile)
+        on_rec = None
+        cap = bool(self.config.capture_steering_diagnostics)
+        if cap:
+            prof_key = str(profile)
+
+            def _record(layer_idx: int, xb: torch.Tensor, xa: torch.Tensor) -> None:
+                self._profile_captured_before.setdefault(prof_key, {}).setdefault(
+                    layer_idx, []
+                ).append(xb)
+                self._profile_captured_after.setdefault(prof_key, {}).setdefault(
+                    layer_idx, []
+                ).append(xa)
+
+            on_rec = _record
+        return SubspaceSteeringSpec(
+            self.steering_profiles[profile],
+            steer_start_pos=int(steer_start_pos),
+            label=str(profile),
+            capture_diagnostics=cap,
+            on_record=on_rec,
+        )
+
+    def clear_steering_diagnostics(self) -> None:
+        self._profile_captured_before.clear()
+        self._profile_captured_after.clear()
+
+    def steering_svreg_report(
+        self, profile: str | None = None, **kwargs
+    ) -> dict[str, dict]:
+        names = [profile] if profile is not None else sorted(self._profile_captured_before)
+        out: dict[str, dict] = {}
+        for name in names:
+            assert name is not None
+            b_map = self._profile_captured_before.get(name, {})
+            a_map = self._profile_captured_after.get(name, {})
+            if not b_map:
+                continue
+            before = {k: torch.cat(v, dim=0) for k, v in sorted(b_map.items()) if v}
+            after = {k: torch.cat(v, dim=0) for k, v in sorted(a_map.items()) if v}
+            layers = self.steering_profiles.get(name, {})
+            tgt = {
+                k: layers[k].basis_f64
+                for k in before
+                if k in layers and layers[k].basis_f64 is not None
+            }
+            target_subspace = tgt if len(tgt) == len(before) and tgt else None
+            out[name] = compute_svreg_profile(
+                before, after, target_subspace=target_subspace, **kwargs
+            )
+        return out
+
+    def telemetry_metrics(self) -> dict[str, int]:
+        st = self.block_manager.stats()
+        pc = st.prefix_cache
+        prefix_obj = getattr(self.block_manager, "_prefix", None)
+        dag = getattr(prefix_obj, "dag", None) if prefix_obj is not None else None
+        hc = self.host_cache
+        gr = self.graph_runner
+        pr = self.piecewise_runner
+        return {
+            "kv_host_blocks_total": int(st.num_host_blocks),
+            "kv_l2_blocks_cached": int(pc.num_l2_cached_blocks) if pc is not None else 0,
+            "prefix_cache_hits_total": int(pc.hits) if pc is not None else 0,
+            "prefix_cache_misses_total": int(pc.misses) if pc is not None else 0,
+            "prefix_cache_l2_hits_total": int(pc.l2_hits) if pc is not None else 0,
+            "prefix_cache_l2_spills_total": int(pc.l2_spills) if pc is not None else 0,
+            "prefix_cache_evictions_total": int(pc.evictions) if pc is not None else 0,
+            "prefix_cache_l2_evictions_total": int(pc.l2_evictions) if pc is not None else 0,
+            "prefix_cache_compaction_reclaimed_total": (
+                int(pc.compaction_reclaimed) if pc is not None else 0
+            ),
+            "prefix_cache_sleeping_protected_total": (
+                int(pc.sleeping_protected) if pc is not None else 0
+            ),
+            "dag_compactions_detected_total": (
+                int(dag.compactions_detected) if dag is not None else 0
+            ),
+            "dag_branches_detected_total": (
+                int(dag.branches_detected) if dag is not None else 0
+            ),
+            "l2_h2d_blocks_total": int(hc.h2d_blocks_copied) if hc is not None else 0,
+            "l2_d2h_blocks_total": int(hc.d2h_blocks_copied) if hc is not None else 0,
+            "l2_h2d_bytes_total": int(hc.h2d_bytes_copied) if hc is not None else 0,
+            "l2_d2h_bytes_total": int(hc.d2h_bytes_copied) if hc is not None else 0,
+            "l2_pipelined_steps_total": int(hc.pipelined_prefetch_steps) if hc is not None else 0,
+            "l2_bulk_steps_total": int(hc.bulk_prefetch_steps) if hc is not None else 0,
+            "pd_transitions_total": int(self.pd_transitions),
+            "graph_captures_total": int(getattr(gr, "capture_count", 0))
+            + int(getattr(pr, "capture_count", 0)),
+            "graph_replays_total": int(getattr(gr, "replay_count", 0))
+            + int(getattr(pr, "replay_count", 0)),
+            "steering_profiles_loaded": len(self.steering_profiles),
+        }
 
     # ---- request API ----------------------------------------------------------------
     def add_request(self, request_id: str, prompt: str | list[int],

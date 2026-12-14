@@ -136,9 +136,45 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
         if not async_engine.is_running:
             raise HTTPException(503, "engine is not running")
 
+    def check_steering(profile: str | None) -> None:
+        if profile is None:
+            return
+        try:
+            async_engine.validate_steering_profile(profile)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    def resolve_chat_steer_start(
+        tok, messages: list[dict[str, Any]], prompt_ids: list[int], req: ChatCompletionRequest
+    ) -> int:
+        if req.steer_start_message_idx is None:
+            return int(req.steer_start_pos)
+        if req.steer_start_pos > 0:
+            raise HTTPException(
+                400, "specify at most one of steer_start_pos or steer_start_message_idx"
+            )
+        idx = int(req.steer_start_message_idx)
+        if idx > len(messages):
+            raise HTTPException(
+                400,
+                f"steer_start_message_idx={idx} exceeds messages length {len(messages)}",
+            )
+        if idx == 0:
+            return 0
+        if idx == len(messages):
+            return len(prompt_ids)
+        prefix_ids = tok.apply_chat_template(messages[:idx], add_generation_prompt=False)
+        limit = min(len(prefix_ids), len(prompt_ids))
+        k = 0
+        while k < limit and prefix_ids[k] == prompt_ids[k]:
+            k += 1
+        return k
+
     async def stream(request: Request, request_id: str, prompt_ids: list[int],
                      req: CompletionRequest | ChatCompletionRequest, chunk: Chunk,
-                     first: dict[str, Any] | None = None) -> AsyncIterator[bytes]:
+                     first: dict[str, Any] | None = None,
+                     *,
+                     steer_start_pos: int = 0) -> AsyncIterator[bytes]:
         """SSE body: an optional leading chunk, one chunk per output, a `[DONE]` sentinel.
 
         Outputs are taken in batches (`generate_batches`: whatever the engine has queued
@@ -156,7 +192,13 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
         if first is not None:
             yield b"data: " + _dumpb(first) + b"\n\n"
         n_prompt = len(prompt_ids)
-        gen = async_engine.generate_batches(request_id, prompt_ids, to_sampling_params(req))
+        gen = async_engine.generate_batches(
+            request_id,
+            prompt_ids,
+            to_sampling_params(req),
+            steering_profile=req.steering_profile,
+            steer_start_pos=steer_start_pos,
+        )
         try:
             async for batch in gen:
                 parts = []
@@ -171,15 +213,24 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
         yield b"data: [DONE]\n\n"
 
     async def collect(request_id: str, prompt_ids: list[int],
-                      req: CompletionRequest | ChatCompletionRequest) -> tuple[str, RequestOutput]:
+                      req: CompletionRequest | ChatCompletionRequest,
+                      *,
+                      steer_start_pos: int = 0) -> tuple[str, RequestOutput]:
         parts: list[str] = []
-        async for out in async_engine.generate(request_id, prompt_ids, to_sampling_params(req)):
+        async for out in async_engine.generate(
+            request_id,
+            prompt_ids,
+            to_sampling_params(req),
+            steering_profile=req.steering_profile,
+            steer_start_pos=steer_start_pos,
+        ):
             parts.append(out.text_delta)
         return "".join(parts), out
 
     @app.post("/v1/completions")
     async def completions(req: CompletionRequest, request: Request):
         require_running()
+        check_steering(req.steering_profile)
         p = req.prompt
         if isinstance(p, str):
             prompt_ids = tokenizer().encode(p)
@@ -196,8 +247,10 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
             def chunk(out: RequestOutput) -> dict[str, Any]:
                 return {**base, "choices": [{"index": 0, "text": out.text_delta,
                                              "finish_reason": _finish(out)}]}
-            return _sse_response(stream(request, rid, prompt_ids, req, chunk))
-        text, last = await collect(rid, prompt_ids, req)
+            return _sse_response(
+                stream(request, rid, prompt_ids, req, chunk, steer_start_pos=req.steer_start_pos)
+            )
+        text, last = await collect(rid, prompt_ids, req, steer_start_pos=req.steer_start_pos)
         return CompletionResponse(
             id=rid, created=base["created"], model=req.model,
             choices=[CompletionChoice(text=text, finish_reason=_finish(last))],
@@ -206,8 +259,11 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest, request: Request):
         require_running()
+        check_steering(req.steering_profile)
+        tok = tokenizer()
         messages = [m.model_dump() for m in req.messages]
-        prompt_ids = tokenizer().apply_chat_template(messages, add_generation_prompt=True)
+        prompt_ids = tok.apply_chat_template(messages, add_generation_prompt=True)
+        start_pos = resolve_chat_steer_start(tok, messages, prompt_ids, req)
         rid = new_id("chatcmpl-")
         created_at = now()
         if req.stream:
@@ -219,9 +275,18 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
 
             def chunk(out: RequestOutput) -> dict[str, Any]:
                 return mk(ChatDelta(content=out.text_delta), _finish(out))
-            return _sse_response(stream(request, rid, prompt_ids, req, chunk,
-                                        first=mk(ChatDelta(role="assistant", content=""))))
-        text, last = await collect(rid, prompt_ids, req)
+            return _sse_response(
+                stream(
+                    request,
+                    rid,
+                    prompt_ids,
+                    req,
+                    chunk,
+                    first=mk(ChatDelta(role="assistant", content="")),
+                    steer_start_pos=start_pos,
+                )
+            )
+        text, last = await collect(rid, prompt_ids, req, steer_start_pos=start_pos)
         return ChatCompletionResponse(
             id=rid, created=created_at, model=req.model,
             choices=[ChatCompletionChoice(message=ChatCompletionMessage(content=text),
