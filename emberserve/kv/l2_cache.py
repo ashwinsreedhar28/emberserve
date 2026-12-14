@@ -19,6 +19,7 @@ On CUDA:
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Union
 
@@ -113,6 +114,9 @@ class HostKVCache:
         l1_device: str | torch.device,
         l1_dtype: torch.dtype,
         host_kv_dtype: str = "auto",
+        *,
+        pin_memory: bool | None = None,
+        force_pin_failure: bool = False,
     ) -> None:
         assert num_blocks > 0 and block_size > 0, (num_blocks, block_size)
         self.config = config
@@ -123,7 +127,15 @@ class HostKVCache:
         self.storage_dtype, self.is_fp8 = _resolve_host_dtype(host_kv_dtype, l1_dtype)
         self.num_layers = config.num_hidden_layers
         self.is_mla = config.mla is not None
-        self.pin = self.l1_device.type == "cuda" and torch.cuda.is_available()
+        self._force_pin_failure = bool(force_pin_failure)
+        if pin_memory is not None:
+            self.pin = bool(pin_memory)
+        elif self._force_pin_failure:
+            self.pin = True
+        else:
+            self.pin = self.l1_device.type == "cuda" and torch.cuda.is_available()
+        self.pin_requested: bool = self.pin
+        self.pin_fallback_unpinned: bool = False
         # Per-channel Key/Latent scaling across tokens when block_size >= 8 (smaller metadata
         # and immune to channel bias + token-0 sink outliers); per-token scaling for tiny blocks.
         self.key_amax_dim = 1 if block_size >= 8 else -1
@@ -132,84 +144,38 @@ class HostKVCache:
             l1_dtype if l1_dtype in (torch.float16, torch.bfloat16) else torch.float16
         )
 
+        if self.is_mla:
+            assert config.mla is not None
+            self.latent_dim = config.mla.latent_dim
+        else:
+            self.num_kv_heads = config.num_key_value_heads
+            self.head_dim = config.head_dim
+
+        self._clear_host_slabs()
         with torch.inference_mode(False):
-            if self.is_mla:
-                assert config.mla is not None
-                self.latent_dim = config.mla.latent_dim
-                shape = (num_blocks, block_size, self.latent_dim)
-                self.latent_host: list[Tensor] = [
-                    torch.zeros(shape, dtype=self.storage_dtype, pin_memory=self.pin)
-                    for _ in range(self.num_layers)
-                ]
-                self.k_host: list[Tensor] = []
-                self.v_host: list[Tensor] = []
-                if self.is_fp8:
-                    m_shape = (num_blocks, 1, self.latent_dim)
-                    s_shape = (
-                        (num_blocks, 1, self.latent_dim)
-                        if self.key_amax_dim == 1
-                        else (num_blocks, block_size, 1)
-                    )
-                    self.latent_mean: list[Tensor] = [
-                        torch.zeros(m_shape, dtype=self.meta_dtype, pin_memory=self.pin)
-                        for _ in range(self.num_layers)
-                    ]
-                    self.latent_scale: list[Tensor] = [
-                        torch.ones(s_shape, dtype=self.meta_dtype, pin_memory=self.pin)
-                        for _ in range(self.num_layers)
-                    ]
-                else:
-                    self.latent_mean = []
-                    self.latent_scale = []
-                self.k_mean: list[Tensor] = []
-                self.k_scale: list[Tensor] = []
-                self.v_scale: list[Tensor] = []
-            else:
-                self.num_kv_heads = config.num_key_value_heads
-                self.head_dim = config.head_dim
-                shape = (num_blocks, block_size, self.num_kv_heads, self.head_dim)
-                self.k_host = [
-                    torch.zeros(shape, dtype=self.storage_dtype, pin_memory=self.pin)
-                    for _ in range(self.num_layers)
-                ]
-                self.v_host = [
-                    torch.zeros(shape, dtype=self.storage_dtype, pin_memory=self.pin)
-                    for _ in range(self.num_layers)
-                ]
-                self.latent_host = []
-                self.latent_mean = []
-                self.latent_scale = []
-                if self.is_fp8:
-                    km_shape = (num_blocks, 1, self.num_kv_heads, self.head_dim)
-                    ks_shape = (
-                        (num_blocks, 1, self.num_kv_heads, self.head_dim)
-                        if self.key_amax_dim == 1
-                        else (num_blocks, block_size, self.num_kv_heads, 1)
-                    )
-                    vs_shape = (num_blocks, block_size, self.num_kv_heads, 1)
-                    self.k_mean = [
-                        torch.zeros(km_shape, dtype=self.meta_dtype, pin_memory=self.pin)
-                        for _ in range(self.num_layers)
-                    ]
-                    self.k_scale = [
-                        torch.ones(ks_shape, dtype=self.meta_dtype, pin_memory=self.pin)
-                        for _ in range(self.num_layers)
-                    ]
-                    self.v_scale = [
-                        torch.ones(vs_shape, dtype=self.meta_dtype, pin_memory=self.pin)
-                        for _ in range(self.num_layers)
-                    ]
-                else:
-                    self.k_mean = []
-                    self.k_scale = []
-                    self.v_scale = []
+            try:
+                self._allocate_host_slabs()
+            except (RuntimeError, MemoryError, OSError) as exc:
+                if not self.pin:
+                    raise
+                self._clear_host_slabs()
+                warnings.warn(
+                    f"HostKVCache pinned host allocation failed ({exc}); falling back to "
+                    "pageable host DRAM (pin_memory=False). Increase RLIMIT_MEMLOCK (ulimit -l) "
+                    "for async pinned DMA.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self.pin = False
+                self.pin_fallback_unpinned = True
+                self._allocate_host_slabs()
 
         self.kv_prefetch_stream: torch.cuda.Stream | None = None
         self.kv_d2h_stream: torch.cuda.Stream | None = None
         self._h2d_events: list[torch.cuda.Event] = []
         self._d2h_done_event: torch.cuda.Event | None = None
         self._compute_ready_event: torch.cuda.Event | None = None
-        if self.pin:
+        if self.pin and self.l1_device.type == "cuda" and torch.cuda.is_available():
             self.kv_prefetch_stream = torch.cuda.Stream(device=self.l1_device)
             self.kv_d2h_stream = torch.cuda.Stream(device=self.l1_device)
             self._h2d_events = [
@@ -248,6 +214,83 @@ class HostKVCache:
         self.pipelined_prefetch_steps = 0
         self.bulk_prefetch_steps = 0
         self.spill_steps = 0
+
+    def _clear_host_slabs(self) -> None:
+        self.latent_host: list[Tensor] = []
+        self.latent_mean: list[Tensor] = []
+        self.latent_scale: list[Tensor] = []
+        self.k_host: list[Tensor] = []
+        self.v_host: list[Tensor] = []
+        self.k_mean: list[Tensor] = []
+        self.k_scale: list[Tensor] = []
+        self.v_scale: list[Tensor] = []
+
+    def _alloc_host_slab(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        fill_one: bool = False,
+    ) -> Tensor:
+        if self.pin and self._force_pin_failure:
+            raise RuntimeError("cudaErrorMemoryAllocation: simulated RLIMIT_MEMLOCK failure")
+        fn = torch.ones if fill_one else torch.zeros
+        return fn(shape, dtype=dtype, pin_memory=self.pin)
+
+    def _allocate_host_slabs(self) -> None:
+        num_blocks = self.num_blocks
+        block_size = self.block_size
+        if self.is_mla:
+            shape = (num_blocks, block_size, self.latent_dim)
+            self.latent_host = [
+                self._alloc_host_slab(shape, self.storage_dtype)
+                for _ in range(self.num_layers)
+            ]
+            if self.is_fp8:
+                m_shape = (num_blocks, 1, self.latent_dim)
+                s_shape = (
+                    (num_blocks, 1, self.latent_dim)
+                    if self.key_amax_dim == 1
+                    else (num_blocks, block_size, 1)
+                )
+                self.latent_mean = [
+                    self._alloc_host_slab(m_shape, self.meta_dtype)
+                    for _ in range(self.num_layers)
+                ]
+                self.latent_scale = [
+                    self._alloc_host_slab(s_shape, self.meta_dtype, fill_one=True)
+                    for _ in range(self.num_layers)
+                ]
+        else:
+            shape = (num_blocks, block_size, self.num_kv_heads, self.head_dim)
+            self.k_host = [
+                self._alloc_host_slab(shape, self.storage_dtype)
+                for _ in range(self.num_layers)
+            ]
+            self.v_host = [
+                self._alloc_host_slab(shape, self.storage_dtype)
+                for _ in range(self.num_layers)
+            ]
+            if self.is_fp8:
+                km_shape = (num_blocks, 1, self.num_kv_heads, self.head_dim)
+                ks_shape = (
+                    (num_blocks, 1, self.num_kv_heads, self.head_dim)
+                    if self.key_amax_dim == 1
+                    else (num_blocks, block_size, self.num_kv_heads, 1)
+                )
+                vs_shape = (num_blocks, block_size, self.num_kv_heads, 1)
+                self.k_mean = [
+                    self._alloc_host_slab(km_shape, self.meta_dtype)
+                    for _ in range(self.num_layers)
+                ]
+                self.k_scale = [
+                    self._alloc_host_slab(ks_shape, self.meta_dtype, fill_one=True)
+                    for _ in range(self.num_layers)
+                ]
+                self.v_scale = [
+                    self._alloc_host_slab(vs_shape, self.meta_dtype, fill_one=True)
+                    for _ in range(self.num_layers)
+                ]
 
     def memory_bytes(self) -> int:
         tensors = (
@@ -401,7 +444,7 @@ class HostKVCache:
                 dev_idx = dev_buf[:n]
                 dev_idx.copy_(pin_buf[:n], non_blocking=True)
             else:
-                dev_idx = torch.tensor(dev_srcs, dtype=torch.long)
+                dev_idx = torch.tensor(dev_srcs, dtype=torch.long, device=self.l1_device)
 
         return _TransferPlan(
             n_blocks=n,
@@ -443,7 +486,7 @@ class HostKVCache:
                 dev_idx = dev_buf[:n]
                 dev_idx.copy_(pin_buf[:n], non_blocking=True)
             else:
-                dev_idx = torch.tensor(dev_dsts, dtype=torch.long)
+                dev_idx = torch.tensor(dev_dsts, dtype=torch.long, device=self.l1_device)
 
         return _TransferPlan(
             n_blocks=n,

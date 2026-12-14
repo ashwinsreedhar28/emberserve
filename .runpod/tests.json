@@ -1,0 +1,73 @@
+{
+  "tests": [
+    {
+      "name": "agent_mode_chat_smoke",
+      "input": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Say hello in five words."
+          }
+        ],
+        "sampling_params": {
+          "max_tokens": 16,
+          "temperature": 0
+        }
+      },
+      "timeout": 300000
+    },
+    {
+      "name": "openai_passthrough_chat",
+      "input": {
+        "openai_route": "/v1/chat/completions",
+        "openai_input": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "Say hello in five words."
+            }
+          ],
+          "max_tokens": 16,
+          "temperature": 0
+        }
+      },
+      "timeout": 300000
+    }
+  ],
+  "config": {
+    "gpuTypeId": "NVIDIA GeForce RTX 4090",
+    "gpuCount": 1,
+    "containerDiskInGb": 40,
+    "allowedCudaVersions": [
+      "12.8",
+      "12.9",
+      "13.0"
+    ],
+    "env": [
+      {
+        "key": "MODEL_REPO",
+        "value": "Qwen/Qwen2.5-0.5B-Instruct"
+      },
+      {
+        "key": "AGENT_MODE",
+        "value": "1"
+      },
+      {
+        "key": "HOST_KV_GB",
+        "value": "auto"
+      },
+      {
+        "key": "HOST_KV_DTYPE",
+        "value": "fp8"
+      },
+      {
+        "key": "ENABLE_DAG_EVICTION",
+        "value": "1"
+      },
+      {
+        "key": "MAX_MODEL_LEN",
+        "value": "4096"
+      }
+    ]
+  }
+}

@@ -249,3 +249,53 @@ def test_concurrent_sibling_rollouts_sharing_early_file_do_not_ping_pong_compact
     bm.register_full_blocks(1, rollout_b)
     bm.free(1)
     check_invariants(bm)
+
+
+def test_subagent_viewing_same_repo_file_not_misclassified_as_compaction() -> None:
+    """A sub-agent forking inside the initial prompt (`best_k < initial_blocks`) that views the
+    same repository file as the parent's recent tail must be classified as `branch_fork`, while a
+    root-preserving context shrinkage (`best_k >= initial_blocks`) is classified as `compaction`."""
+    bm = BlockManager(
+        num_blocks=40,
+        block_size=BLOCK,
+        enable_prefix_caching=True,
+        num_host_blocks=32,
+        enable_dag_eviction=True,
+    )
+    g = torch.Generator().manual_seed(919)
+    sys_hdr = torch.randint(2, 200, (8,), generator=g).tolist()       # 2 blocks (subagent fork point)
+    user_task = torch.randint(2, 200, (8,), generator=g).tolist()     # +2 blocks -> initial_blocks = 4
+    mid_work = torch.randint(2, 200, (16,), generator=g).tolist()     # 4 blocks (compacted later)
+    shared_repo_file = torch.randint(2, 200, (16,), generator=g).tolist()  # 4 blocks viewed by both
+
+    # Turn 0 establishes `initial_blocks = 4`.
+    t0 = sys_hdr + user_task + [201, 202]
+    bm.allocate_with_prefix(0, t0)
+    bm.register_full_blocks(0, t0)
+    bm.free(0)
+
+    # Turn 1 grows parent trajectory to 12 full blocks ending with `shared_repo_file`.
+    t1 = sys_hdr + user_task + mid_work + shared_repo_file + [203, 204]
+    bm.allocate_with_prefix(1, t1)
+    bm.register_full_blocks(1, t1)
+    bm.free(1)
+    assert bm.last_lineage is not None and bm.last_lineage.kind == "append"
+
+    # Sub-agent forks at `sys_hdr` (2 blocks < initial_blocks=4) and opens `shared_repo_file`.
+    sub_prompt = sys_hdr + [211, 212, 213, 214] + shared_repo_file + [215]
+    bm.allocate_with_prefix(2, sub_prompt)
+    assert bm.last_lineage is not None
+    assert bm.last_lineage.kind == "branch_fork"
+    assert len(bm.last_lineage.dead_compacted_hashes) == 0
+    bm.register_full_blocks(2, sub_prompt)
+    bm.free(2)
+
+    # Parent compacts `mid_work` while retaining `sys_hdr + user_task` (4 blocks >= initial_blocks=4).
+    t2_compacted = sys_hdr + user_task + [221, 222, 223] + shared_repo_file + [224]
+    bm.allocate_with_prefix(3, t2_compacted)
+    assert bm.last_lineage is not None
+    assert bm.last_lineage.kind == "compaction"
+    assert len(bm.last_lineage.dead_compacted_hashes) > 0
+    bm.register_full_blocks(3, t2_compacted)
+    bm.free(3)
+    check_invariants(bm)

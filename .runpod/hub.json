@@ -1,0 +1,160 @@
+{
+  "title": "EmberServe Agentic LLM Worker",
+  "description": "OpenAI-compatible LLM inference engine with FP8 Host-DRAM L2 KV tiering, LineageDAG compaction eviction, and SVReg-gated .safetensors activation steering.",
+  "type": "serverless",
+  "category": "language",
+  "config": {
+    "runsOn": "GPU",
+    "containerDiskInGb": 40,
+    "gpuCount": 1,
+    "gpuIds": "AMPERE_24,ADA_24,ADA_48_PRO,AMPERE_80,HOPPER_141",
+    "allowedCudaVersions": [
+      "12.8",
+      "12.9",
+      "13.0"
+    ],
+    "presets": [
+      {
+        "name": "Qwen2.5-7B Agent Mode (24GB + FP8 Host L2)",
+        "defaults": {
+          "MODEL_REPO": "Qwen/Qwen2.5-7B-Instruct",
+          "AGENT_MODE": "1",
+          "HOST_KV_GB": "auto",
+          "HOST_KV_DTYPE": "fp8",
+          "ENABLE_DAG_EVICTION": "1",
+          "MAX_MODEL_LEN": 8192
+        }
+      },
+      {
+        "name": "Qwen3-8B Agent Mode (24GB + FP8 Host L2)",
+        "defaults": {
+          "MODEL_REPO": "Qwen/Qwen3-8B",
+          "AGENT_MODE": "1",
+          "HOST_KV_GB": "auto",
+          "HOST_KV_DTYPE": "fp8",
+          "ENABLE_DAG_EVICTION": "1",
+          "MAX_MODEL_LEN": 8192
+        }
+      }
+    ],
+    "env": [
+      {
+        "key": "MODEL_REPO",
+        "input": {
+          "name": "Hugging Face Model",
+          "type": "huggingface",
+          "description": "Hugging Face repository ID fetched and streamed into EmberServe at cold start.",
+          "default": "Qwen/Qwen3-8B",
+          "required": true
+        }
+      },
+      {
+        "key": "AGENT_MODE",
+        "input": {
+          "name": "Agent Mode",
+          "type": "string",
+          "description": "Enable prefix caching, LineageDAG eviction, FP8 Host-DRAM L2 tiering, and cgroup-aware L2 sizing.",
+          "options": [
+            {
+              "label": "Enabled (1)",
+              "value": "1"
+            },
+            {
+              "label": "Disabled (0)",
+              "value": "0"
+            }
+          ],
+          "default": "1"
+        }
+      },
+      {
+        "key": "HOST_KV_GB",
+        "input": {
+          "name": "Host-DRAM L2 Budget (GiB or auto)",
+          "type": "string",
+          "description": "Host-DRAM L2 KV cache budget in GiB, 'auto' for cgroup-safe sizing (up to 24 GiB), or '0' to disable.",
+          "default": "auto"
+        }
+      },
+      {
+        "key": "HOST_KV_DTYPE",
+        "input": {
+          "name": "Host-DRAM L2 Dtype",
+          "type": "string",
+          "description": "Storage dtype for Host-DRAM L2 KV slabs ('fp8' uses channel-centered float8_e4m3fn at ~50.8% of FP16 bytes).",
+          "options": [
+            {
+              "label": "FP8 E4M3 (fp8)",
+              "value": "fp8"
+            },
+            {
+              "label": "FP16 (fp16)",
+              "value": "fp16"
+            },
+            {
+              "label": "BF16 (bf16)",
+              "value": "bf16"
+            },
+            {
+              "label": "Match L1 Dtype (auto)",
+              "value": "auto"
+            }
+          ],
+          "default": "fp8",
+          "advanced": true
+        }
+      },
+      {
+        "key": "ENABLE_DAG_EVICTION",
+        "input": {
+          "name": "LineageDAG Compaction Eviction",
+          "type": "string",
+          "description": "Reclaim superseded mid-turn compaction blocks and protect sleeping sub-agent branches in L2.",
+          "options": [
+            {
+              "label": "Enabled (1)",
+              "value": "1"
+            },
+            {
+              "label": "Disabled (0)",
+              "value": "0"
+            }
+          ],
+          "default": "1",
+          "advanced": true
+        }
+      },
+      {
+        "key": "MAX_MODEL_LEN",
+        "input": {
+          "name": "Max Context Length",
+          "type": "number",
+          "description": "Maximum sequence length supported per request.",
+          "min": 512,
+          "max": 32768,
+          "default": 8192
+        }
+      },
+      {
+        "key": "STEERING_PROFILES",
+        "input": {
+          "name": "Steering Profiles (.safetensors)",
+          "type": "string",
+          "description": "Optional path to an SVReg-verified .safetensors steering bundle (for example /runpod-volume/steering/profiles.safetensors).",
+          "default": "",
+          "advanced": true
+        }
+      },
+      {
+        "key": "HF_TOKEN",
+        "input": {
+          "name": "Hugging Face Token",
+          "type": "string",
+          "description": "Optional Hugging Face token for higher download rate limits.",
+          "default": "",
+          "advanced": true
+        }
+      }
+    ]
+  }
+}

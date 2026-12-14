@@ -5,8 +5,115 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+try:
+    from jinja2 import TemplateError as _TemplateError
+except ImportError:  # pragma: no cover
+    _TemplateError = Exception  # type: ignore[misc,assignment]
+
+
+def _template_str(tok: Any, tools: list[dict] | None) -> str | None:
+    if hasattr(tok, "get_chat_template"):
+        try:
+            tpl = tok.get_chat_template(tools=tools)
+            if isinstance(tpl, str):
+                return tpl
+        except Exception:  # noqa: BLE001
+            pass
+    tpl = getattr(tok, "chat_template", None)
+    return tpl if isinstance(tpl, str) else None
+
+
+def _flip_tool_call_arguments(messages: list[dict]) -> list[dict] | None:
+    """Toggle `tool_calls[*].function.arguments` between `dict` and JSON `str`."""
+    changed = False
+    out: list[dict] = []
+    for m in messages:
+        tcs = m.get("tool_calls")
+        if not tcs:
+            out.append(m)
+            continue
+        new_tcs: list[dict] = []
+        for tc in tcs:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if not isinstance(fn, dict) or "arguments" not in fn:
+                new_tcs.append(tc)
+                continue
+            args = fn["arguments"]
+            new_args: Any = args
+            if isinstance(args, dict):
+                new_args = json.dumps(args)
+                changed = True
+            elif isinstance(args, str):
+                try:
+                    parsed = json.loads(args)
+                    if isinstance(parsed, dict):
+                        new_args = parsed
+                        changed = True
+                except ValueError:
+                    pass
+            new_tcs.append({**tc, "function": {**fn, "arguments": new_args}})
+        out.append({**m, "tool_calls": new_tcs})
+    return out if changed else None
+
+
+def _format_tools_system_block(tools: list[dict]) -> str:
+    tool_lines = "\n".join(json.dumps(t, separators=(",", ":")) for t in tools)
+    return (
+        "# Tools\n\n"
+        "You may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        f"<tools>\n{tool_lines}\n</tools>\n\n"
+        "For each function call, return a json object with function name and arguments "
+        "within <tool_call></tool_call> XML tags:\n"
+        '<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>'
+    )
+
+
+def _fallback_tool_messages(messages: list[dict], tools: list[dict] | None) -> list[dict]:
+    """Normalize `tools`, `tool_calls`, and `role="tool"` for templates without native Jinja
+    tool support so every checkpoint family can participate in tool-calling loops."""
+    out: list[dict] = []
+    for m in messages:
+        role = "system" if m.get("role") == "developer" else m.get("role", "user")
+        content = m.get("content") or ""
+        if role == "assistant" and m.get("tool_calls"):
+            blocks: list[str] = []
+            for tc in m["tool_calls"]:
+                fn = tc.get("function", tc) if isinstance(tc, dict) else {}
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        pass
+                payload = json.dumps({"name": fn.get("name", ""), "arguments": args})
+                blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
+            joined = "\n".join(blocks)
+            full_content = f"{content}\n{joined}" if content else joined
+            out.append({"role": "assistant", "content": full_content})
+        elif role == "tool":
+            tcid = m.get("tool_call_id") or m.get("name")
+            open_tag = f'<tool_response id="{tcid}">' if tcid else "<tool_response>"
+            out.append({"role": "user", "content": f"{open_tag}\n{content}\n</tool_response>"})
+        else:
+            msg_copy = {"role": role, "content": content}
+            if m.get("name") is not None:
+                msg_copy["name"] = m["name"]
+            out.append(msg_copy)
+
+    if tools:
+        block = _format_tools_system_block(tools)
+        if out and out[0]["role"] == "system":
+            existing = out[0].get("content") or ""
+            out[0] = {**out[0], "content": f"{block}\n\n{existing}" if existing else block}
+        else:
+            out.insert(0, {"role": "system", "content": block})
+    return out
 
 
 def has_tokenizer(model_dir: str | Path) -> bool:
@@ -55,11 +162,53 @@ class Tokenizer:
             return self._backend.decode_batch(batch, skip_special_tokens=skip_special_tokens)
         return [self.decode(ids, skip_special_tokens=skip_special_tokens) for ids in batch]
 
-    def apply_chat_template(self, messages: list[dict], add_generation_prompt: bool = True) -> list[int]:
+    def apply_chat_template(
+        self,
+        messages: list[dict],
+        add_generation_prompt: bool = True,
+        tools: list[dict] | None = None,
+    ) -> list[int]:
         # tokenize=False then encode: transformers 5.x returns an Encoding from tokenize=True.
-        text = self._tok.apply_chat_template(messages, tokenize=False,
-                                             add_generation_prompt=add_generation_prompt)
-        return self._tok.encode(text, add_special_tokens=False)
+        has_tool_history = any(m.get("tool_calls") or m.get("role") == "tool" for m in messages)
+        if not tools and not has_tool_history:
+            text = self._tok.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=add_generation_prompt
+            )
+            return self._tok.encode(text, add_special_tokens=False)
+
+        tpl = _template_str(self._tok, tools)
+        if tpl is not None:
+            native_capable = ("tools" in tpl) if tools else ("tool_calls" in tpl)
+            if not native_capable:
+                fb_msgs = _fallback_tool_messages(messages, tools)
+                text = self._tok.apply_chat_template(
+                    fb_msgs, tokenize=False, add_generation_prompt=add_generation_prompt
+                )
+                return self._tok.encode(text, add_special_tokens=False)
+
+        kwargs: dict[str, Any] = {
+            "tokenize": False,
+            "add_generation_prompt": add_generation_prompt,
+        }
+        if tools:
+            kwargs["tools"] = tools
+
+        try:
+            text = self._tok.apply_chat_template(messages, **kwargs)
+            return self._tok.encode(text, add_special_tokens=False)
+        except (TypeError, ValueError, _TemplateError):
+            flipped = _flip_tool_call_arguments(messages)
+            if flipped is not None:
+                try:
+                    text = self._tok.apply_chat_template(flipped, **kwargs)
+                    return self._tok.encode(text, add_special_tokens=False)
+                except (TypeError, ValueError, _TemplateError):
+                    pass
+            fb_msgs = _fallback_tool_messages(messages, tools)
+            text = self._tok.apply_chat_template(
+                fb_msgs, tokenize=False, add_generation_prompt=add_generation_prompt
+            )
+            return self._tok.encode(text, add_special_tokens=False)
 
     @property
     def raw(self):

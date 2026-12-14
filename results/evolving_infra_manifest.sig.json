@@ -2,7 +2,7 @@
   "payload": {
     "schema_version": "1.0",
     "algorithm": "Ed25519+SHA-256",
-    "generated_at_utc": "2026-12-14T21:15:52.025414+00:00",
+    "generated_at_utc": "2026-12-14T23:03:48.962348+00:00",
     "zero_pickle_verified": true,
     "files": [
       {
@@ -86,6 +86,16 @@
         "sha256": "aad8dc7c7a157c7645f9e21982d3573bda9c8f781ade7773d7f2da5b50e7ae06"
       },
       {
+        "path": "results/evolving_infra_rtx4090_24gb_vram_cliff_7b.json",
+        "bytes": 18627,
+        "sha256": "54c11c28a8e6eba6b61f1d1133f741170adc35eb21d98fb9f143785042de9526"
+      },
+      {
+        "path": "results/evolving_infra_rtx4090_svreg_calibrator_7b.json",
+        "bytes": 61539,
+        "sha256": "d588243c503a68896843ee56b010fe135673f5abfababedd13d81cfc9260e2a8"
+      },
+      {
         "path": "results/evolving_infra_smoke_nsys_overlap_05b.json",
         "bytes": 1366,
         "sha256": "bc91fabd325d4453decc4860ce88c1e0991216e11a966368128103d98753db3d"
@@ -112,7 +122,7 @@
       }
     ]
   },
-  "canonical_payload_sha256": "6f0d44d2bafccb10b8b27886bb07fa94f94bbdbad2cd22105d3a246f97ac002a",
-  "public_key_ed25519_b64": "KMy9kbMNPmifUEN/9BwSYCLjZvfP3YkEZv0IBQSBUXw=",
-  "signature_ed25519_b64": "ppsI/rOyZprGfBNYnWq1YZM1osUGLf8Qdj1gQjN3bm7YrxyqGN8TlPJAOAKdnCnuajQHyJJiH2JopUbH1M6lBw=="
+  "canonical_payload_sha256": "fb8023dc94d3f2bdd172ed52e8bde387682d71bba62f219fdce6c9d57aaf49a8",
+  "public_key_ed25519_b64": "Y5uL0woJ+l0qji+O3EonO9U1mNCjK3qF/V35MSYTw+A=",
+  "signature_ed25519_b64": "NZZASsoFH8qlkwxM+852xhgKExhWj2evrBDJXLgNeqiTKQ1mee4Z/fxpR5OJaba3HzRSFpzHLfzD8azQ3y8uCA=="
 }

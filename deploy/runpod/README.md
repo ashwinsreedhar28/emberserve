@@ -232,6 +232,18 @@ things in it are worth knowing before serving a 7B this way:
 A load-balancing endpoint has none of this (the 0.5B measurements above); the 7B was not
 built as one.
 
+## Agent Mode, Host-DRAM L2 Tiering, Steering, and Runpod Hub
+
+Setting `AGENT_MODE=1` on a Serverless endpoint turns on the multi-turn agentic serving stack (`PREFIX_CACHING=1`, `ENABLE_DAG_EVICTION=1`, `HOST_KV_DTYPE=fp8`, and `HOST_KV_GB=auto`), while allowing any explicit environment variable (`NUM_HOST_BLOCKS`, `HOST_KV_GB`, `HOST_KV_DTYPE`, `LAYER_PIPELINED_PREFETCH`, `ENABLE_DAG_EVICTION`, `PREFIX_CACHING`) to override individual defaults:
+
+- **Cgroup and `RLIMIT_MEMLOCK` safe L2 sizing (`HOST_KV_GB=auto`):** `deploy/runpod/main.py` reads `/sys/fs/cgroup/memory.max`, `/sys/fs/cgroup/memory.current`, and `/proc/meminfo`, keeps `max(6 GiB, 30% of container limit)` free for Python, tokenizer, and shard-download buffers (capped at `24 GiB` auto L2), and divides by the exact GQA or MLA per-block byte size (`fp8` uses ~50.8% of FP16 bytes at `block_size=256`). If a Serverless container imposes a tight `ulimit -l` (`RLIMIT_MEMLOCK`), `HostKVCache` emits a warning and falls back cleanly to pageable host DRAM (`pin_memory=False`) instead of failing at startup.
+- **Zero-pickle `.safetensors` steering on `/runpod-volume` (`STEERING_PROFILES`):** Attach a Runpod Network Volume (mounted at `/runpod-volume`) and set `STEERING_PROFILES=/runpod-volume/steering/profiles.safetensors`. Generate and SVReg-gate the bundle offline or on a Pod with `scripts/calibrate_steering_safetensors.py` (which rejects collapsed or high-drift operators with exit code `2` before writing `.safetensors`). If the volume file is not present yet when a worker starts, `main.py` logs `[worker] warning: STEERING_PROFILES=... not found, starting without steering profiles` to `stderr` and boots normally without crash-looping.
+- **Runpod Hub metadata (`.runpod/hub.json`, `.runpod/tests.json`):** Source metadata and un-nested smoke tests are prepared under `.runpod/` (status: source prepared, listing not yet published on Runpod Hub). To publish the listing:
+  1. Copy `deploy/runpod/Dockerfile.slim` to `.runpod/Dockerfile` when ready for Hub image builds (`.runpod/` takes precedence over the repository root on Runpod Hub, whereas direct Serverless GitHub imports select `deploy/runpod/Dockerfile.slim` in the console).
+  2. Register the repository in the Runpod Console (`Hub -> Add your repo`).
+  3. Cut a tagged GitHub release (Runpod Hub indexes GitHub releases rather than commits).
+  4. Verify the automated Hub build, `tests.json` execution, and manual Hub review state.
+
 ## Benchmark it
 
 ```bash

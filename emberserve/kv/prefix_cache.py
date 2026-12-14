@@ -229,10 +229,21 @@ class LineageDAG:
         fork_hash = ch_tuple[best_k - 1]
         known_fork = self._fork_degree.get(fork_hash, 0) > 0
         has_tail_continuity = bool(new_post_anchors & recent_tail_anchors)
-        is_compaction = (not known_fork and has_tail_continuity) or (
+        shrank = len(token_ids) < best_leaf.num_tokens
+        preserves_task_root = (
+            best_k >= best_leaf.initial_blocks or m == best_leaf.initial_blocks
+        )
+        is_compaction = (
             not known_fork
-            and best_k > best_leaf.initial_blocks
-            and len(token_ids) + block_size <= best_leaf.num_tokens
+            and shrank
+            and preserves_task_root
+            and (
+                has_tail_continuity
+                or (
+                    best_k > best_leaf.initial_blocks
+                    and len(token_ids) + block_size <= best_leaf.num_tokens
+                )
+            )
         )
 
         if is_compaction:

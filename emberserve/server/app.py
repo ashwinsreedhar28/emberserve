@@ -11,7 +11,7 @@ import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
@@ -40,17 +40,42 @@ from emberserve.server.openai_types import (ChatCompletionChoice, ChatCompletion
                                             ChatCompletionChunkChoice, ChatCompletionMessage,
                                             ChatCompletionRequest, ChatCompletionResponse,
                                             ChatDelta, CompletionChoice, CompletionRequest,
-                                            CompletionResponse, ErrorResponse, ModelCard,
-                                            ModelList, Usage, new_id, now, to_sampling_params)
+                                            CompletionResponse, ErrorResponse, FunctionCallDelta,
+                                            ModelCard, ModelList, ToolCallChunk, Usage, new_id,
+                                            now, parse_tool_calls_from_text, to_sampling_params)
 
 SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
+_TOOL_STREAM_MARKERS: tuple[str, ...] = ("<tool_call>", "<|python_tag|>")
 
 
-def _sse_response(body: AsyncIterator[bytes]) -> StreamingResponse:
+def _tool_marker_prefix_len(text: str) -> int:
+    """Length of the longest suffix of `text` that is a proper prefix of a tool-call marker."""
+    best = 0
+    for marker in _TOOL_STREAM_MARKERS:
+        for n in range(min(len(marker) - 1, len(text)), best, -1):
+            if marker.startswith(text[-n:]):
+                best = n
+                break
+    return best
+
+
+def _earliest_tool_marker(text: str) -> int | None:
+    hits = [idx for m in _TOOL_STREAM_MARKERS if (idx := text.find(m)) != -1]
+    return min(hits) if hits else None
+
+
+def _sse_response(
+    body: AsyncIterator[bytes], prompt_cache_key: str | None = None
+) -> StreamingResponse:
     """A text/event-stream response written straight from pre-encoded bytes. Starlette's
     StreamingResponse watches the connection alongside the body, so a client that goes
     away cancels the generator (its `finally` aborts the engine request)."""
-    return StreamingResponse(body, media_type="text/event-stream", headers=SSE_HEADERS)
+    headers = (
+        {**SSE_HEADERS, "x-prompt-cache-key": prompt_cache_key}
+        if prompt_cache_key
+        else SSE_HEADERS
+    )
+    return StreamingResponse(body, media_type="text/event-stream", headers=headers)
 
 Chunk = Callable[[RequestOutput], dict[str, Any]]
 
@@ -145,7 +170,11 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
             raise HTTPException(400, str(exc)) from exc
 
     def resolve_chat_steer_start(
-        tok, messages: list[dict[str, Any]], prompt_ids: list[int], req: ChatCompletionRequest
+        tok,
+        messages: list[dict[str, Any]],
+        prompt_ids: list[int],
+        req: ChatCompletionRequest,
+        tools: list[dict[str, Any]] | None = None,
     ) -> int:
         if req.steer_start_message_idx is None:
             return int(req.steer_start_pos)
@@ -163,7 +192,9 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
             return 0
         if idx == len(messages):
             return len(prompt_ids)
-        prefix_ids = tok.apply_chat_template(messages[:idx], add_generation_prompt=False)
+        prefix_ids = tok.apply_chat_template(
+            messages[:idx], add_generation_prompt=False, tools=tools
+        )
         limit = min(len(prefix_ids), len(prompt_ids))
         k = 0
         while k < limit and prefix_ids[k] == prompt_ids[k]:
@@ -212,6 +243,127 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
             await gen.aclose()
         yield b"data: [DONE]\n\n"
 
+    async def stream_chat_tools(
+        request_id: str,
+        prompt_ids: list[int],
+        req: ChatCompletionRequest,
+        mk: Callable[[ChatDelta, str | None], dict[str, Any]],
+        *,
+        steer_start_pos: int = 0,
+    ) -> AsyncIterator[bytes]:
+        """SSE stream when `tools` are active: streams normal text immediately token-by-token,
+        holds back only trailing prefixes of `<tool_call>` / `<|python_tag|>` so raw tool XML
+        never leaks into `content`, and emits `ToolCallChunk`s + `finish_reason="tool_calls"`."""
+        yield b"data: " + _dumpb(mk(ChatDelta(role="assistant"), None)) + b"\n\n"
+        n_prompt = len(prompt_ids)
+        forced_json = req.tool_choice == "required" or isinstance(req.tool_choice, dict)
+        pending = ""
+        tool_buffer = ""
+        buffering_tools = False
+        emitted_content = False
+
+        gen = async_engine.generate_batches(
+            request_id,
+            prompt_ids,
+            to_sampling_params(req),
+            steering_profile=req.steering_profile,
+            steer_start_pos=steer_start_pos,
+        )
+        try:
+            async for batch in gen:
+                parts: list[bytes] = []
+                for out in batch:
+                    delta = out.text_delta
+                    if buffering_tools:
+                        tool_buffer += delta
+                    elif delta:
+                        pending += delta
+                        hit = _earliest_tool_marker(pending)
+                        if hit is not None:
+                            before = pending[:hit]
+                            if before and (emitted_content or before.strip()):
+                                parts.append(
+                                    b"data: " + _dumpb(mk(ChatDelta(content=before), None)) + b"\n\n"
+                                )
+                                emitted_content = True
+                            tool_buffer = pending[hit:]
+                            pending = ""
+                            buffering_tools = True
+                        elif forced_json and not emitted_content and pending.lstrip().startswith("{"):
+                            tool_buffer = pending
+                            pending = ""
+                            buffering_tools = True
+                        elif not emitted_content and not pending.strip():
+                            pass
+                        else:
+                            hold = _tool_marker_prefix_len(pending)
+                            emit_now = pending[: len(pending) - hold] if hold else pending
+                            pending = pending[len(pending) - hold :] if hold else ""
+                            if emit_now:
+                                parts.append(
+                                    b"data: "
+                                    + _dumpb(mk(ChatDelta(content=emit_now), None))
+                                    + b"\n\n"
+                                )
+                                emitted_content = True
+
+                    if out.finished:
+                        raw_finish = _finish(out)
+                        usage_dict = Usage.of(n_prompt, len(out.output_token_ids)).model_dump()
+                        if buffering_tools:
+                            rem_content, tool_calls = parse_tool_calls_from_text(
+                                tool_buffer, allow_raw_json=True
+                            )
+                            if tool_calls:
+                                if rem_content:
+                                    parts.append(
+                                        b"data: "
+                                        + _dumpb(mk(ChatDelta(content=rem_content), None))
+                                        + b"\n\n"
+                                    )
+                                tc_chunks = [
+                                    ToolCallChunk(
+                                        index=i,
+                                        id=tc.id,
+                                        type="function",
+                                        function=FunctionCallDelta(
+                                            name=tc.function.name,
+                                            arguments=tc.function.arguments,
+                                        ),
+                                    )
+                                    for i, tc in enumerate(tool_calls)
+                                ]
+                                parts.append(
+                                    b"data: "
+                                    + _dumpb(mk(ChatDelta(tool_calls=tc_chunks), None))
+                                    + b"\n\n"
+                                )
+                                fin = "tool_calls" if raw_finish != "length" else raw_finish
+                                final_body = mk(ChatDelta(), fin)
+                                final_body["usage"] = usage_dict
+                                parts.append(b"data: " + _dumpb(final_body) + b"\n\n")
+                            else:
+                                final_body = mk(
+                                    ChatDelta(content=tool_buffer or None), raw_finish
+                                )
+                                final_body["usage"] = usage_dict
+                                parts.append(b"data: " + _dumpb(final_body) + b"\n\n")
+                        else:
+                            if pending:
+                                final_delta = ChatDelta(content=pending)
+                            elif not emitted_content:
+                                final_delta = ChatDelta(content="")
+                            else:
+                                final_delta = ChatDelta()
+                            final_body = mk(final_delta, raw_finish)
+                            final_body["usage"] = usage_dict
+                            parts.append(b"data: " + _dumpb(final_body) + b"\n\n")
+                if parts:
+                    yield b"".join(parts)
+        finally:
+            await gen.aclose()
+        yield b"data: [DONE]\n\n"
+
     async def collect(request_id: str, prompt_ids: list[int],
                       req: CompletionRequest | ChatCompletionRequest,
                       *,
@@ -228,7 +380,7 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
         return "".join(parts), out
 
     @app.post("/v1/completions")
-    async def completions(req: CompletionRequest, request: Request):
+    async def completions(req: CompletionRequest, request: Request, response: Response):
         require_running()
         check_steering(req.steering_profile)
         p = req.prompt
@@ -248,8 +400,11 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
                 return {**base, "choices": [{"index": 0, "text": out.text_delta,
                                              "finish_reason": _finish(out)}]}
             return _sse_response(
-                stream(request, rid, prompt_ids, req, chunk, steer_start_pos=req.steer_start_pos)
+                stream(request, rid, prompt_ids, req, chunk, steer_start_pos=req.steer_start_pos),
+                prompt_cache_key=req.prompt_cache_key,
             )
+        if req.prompt_cache_key:
+            response.headers["x-prompt-cache-key"] = req.prompt_cache_key
         text, last = await collect(rid, prompt_ids, req, steer_start_pos=req.steer_start_pos)
         return CompletionResponse(
             id=rid, created=base["created"], model=req.model,
@@ -257,13 +412,21 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
             usage=Usage.of(len(prompt_ids), len(last.output_token_ids)))
 
     @app.post("/v1/chat/completions")
-    async def chat_completions(req: ChatCompletionRequest, request: Request):
+    async def chat_completions(req: ChatCompletionRequest, request: Request, response: Response):
         require_running()
         check_steering(req.steering_profile)
         tok = tokenizer()
-        messages = [m.model_dump() for m in req.messages]
-        prompt_ids = tok.apply_chat_template(messages, add_generation_prompt=True)
-        start_pos = resolve_chat_steer_start(tok, messages, prompt_ids, req)
+        eff_tools = req.tools if (req.tools and req.tool_choice != "none") else None
+        try:
+            messages = [m.to_template_dict() for m in req.messages]
+            prompt_ids = tok.apply_chat_template(
+                messages, add_generation_prompt=True, tools=eff_tools
+            )
+            start_pos = resolve_chat_steer_start(
+                tok, messages, prompt_ids, req, tools=eff_tools
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         rid = new_id("chatcmpl-")
         created_at = now()
         if req.stream:
@@ -272,6 +435,12 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
                     id=rid, created=created_at, model=req.model,
                     choices=[ChatCompletionChunkChoice(delta=delta, finish_reason=finish)],
                 ).model_dump(exclude_none=True)
+
+            if eff_tools:
+                return _sse_response(
+                    stream_chat_tools(rid, prompt_ids, req, mk, steer_start_pos=start_pos),
+                    prompt_cache_key=req.prompt_cache_key,
+                )
 
             def chunk(out: RequestOutput) -> dict[str, Any]:
                 return mk(ChatDelta(content=out.text_delta), _finish(out))
@@ -284,13 +453,31 @@ def create_app(async_engine: "AsyncLLMEngine | AsyncEngineCoreClient", model_nam
                     chunk,
                     first=mk(ChatDelta(role="assistant", content="")),
                     steer_start_pos=start_pos,
-                )
+                ),
+                prompt_cache_key=req.prompt_cache_key,
             )
+
+        if req.prompt_cache_key:
+            response.headers["x-prompt-cache-key"] = req.prompt_cache_key
         text, last = await collect(rid, prompt_ids, req, steer_start_pos=start_pos)
+        finish_reason = _finish(last)
+        if req.tool_choice != "none" and (
+            eff_tools or "<tool_call>" in text or "<|python_tag|>" in text
+        ):
+            rem_content, tool_calls = parse_tool_calls_from_text(
+                text, allow_raw_json=bool(eff_tools)
+            )
+            if tool_calls:
+                if finish_reason != "length":
+                    finish_reason = "tool_calls"
+                msg = ChatCompletionMessage(content=rem_content, tool_calls=tool_calls)
+            else:
+                msg = ChatCompletionMessage(content=text)
+        else:
+            msg = ChatCompletionMessage(content=text)
         return ChatCompletionResponse(
             id=rid, created=created_at, model=req.model,
-            choices=[ChatCompletionChoice(message=ChatCompletionMessage(content=text),
-                                          finish_reason=_finish(last))],
+            choices=[ChatCompletionChoice(message=msg, finish_reason=finish_reason)],
             usage=Usage.of(len(prompt_ids), len(last.output_token_ids)))
 
     return app
