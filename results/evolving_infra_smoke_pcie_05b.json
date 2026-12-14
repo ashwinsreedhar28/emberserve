@@ -1,0 +1,136 @@
+{
+  "kind": "bench_pcie_kv_overlap",
+  "mode": "cuda",
+  "model": "qwen2.5-0.5b",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "interconnect": {
+    "name": "pcie_gen5_x16",
+    "raw_unidirectional_gbps": 63.015,
+    "sustained_h2d_gbps": 55.0,
+    "dma_launch_us": 2.0
+  },
+  "link_bw_override_gbps": null,
+  "cross_step_layer0": false,
+  "rows": [
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 2048,
+      "batch_tokens": 1,
+      "total_h2d_mb": 25.165824,
+      "serial_step_ms": 1.7157520827216406,
+      "pipelined_step_ms": 1.6443794981266062,
+      "speedup_vs_serial": 1.0434039616015325
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 2048,
+      "batch_tokens": 64,
+      "total_h2d_mb": 25.165824,
+      "serial_step_ms": 1.8502971700703104,
+      "pipelined_step_ms": 1.9036771651978295,
+      "speedup_vs_serial": 0.9719595338414578
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 2048,
+      "batch_tokens": 512,
+      "total_h2d_mb": 25.165824,
+      "serial_step_ms": 3.175864005849386,
+      "pipelined_step_ms": 2.116144838510081,
+      "speedup_vs_serial": 1.500778183068709
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 8192,
+      "batch_tokens": 1,
+      "total_h2d_mb": 100.663296,
+      "serial_step_ms": 4.617539166550462,
+      "pipelined_step_ms": 3.87353275436908,
+      "speedup_vs_serial": 1.192074382575491
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 8192,
+      "batch_tokens": 64,
+      "total_h2d_mb": 100.663296,
+      "serial_step_ms": 4.871666829179351,
+      "pipelined_step_ms": 3.9675111668960503,
+      "speedup_vs_serial": 1.227889884678172
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 8192,
+      "batch_tokens": 512,
+      "total_h2d_mb": 100.663296,
+      "serial_step_ms": 6.030798414334034,
+      "pipelined_step_ms": 3.9433870018304638,
+      "speedup_vs_serial": 1.5293448022054705
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 2048,
+      "batch_tokens": 1,
+      "total_h2d_mb": 12.582912,
+      "serial_step_ms": 1.2287233354679,
+      "pipelined_step_ms": 1.8474737492700417,
+      "speedup_vs_serial": 0.6650829739547762
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 2048,
+      "batch_tokens": 64,
+      "total_h2d_mb": 12.582912,
+      "serial_step_ms": 1.3370734134999414,
+      "pipelined_step_ms": 1.9222922467937071,
+      "speedup_vs_serial": 0.6955619863369458
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 2048,
+      "batch_tokens": 512,
+      "total_h2d_mb": 12.582912,
+      "serial_step_ms": 2.5526218329711505,
+      "pipelined_step_ms": 2.0280023357675723,
+      "speedup_vs_serial": 1.2586878170458402
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 8192,
+      "batch_tokens": 1,
+      "total_h2d_mb": 50.331648,
+      "serial_step_ms": 2.745523670455441,
+      "pipelined_step_ms": 2.0458455837797374,
+      "speedup_vs_serial": 1.3419994608698842
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 8192,
+      "batch_tokens": 64,
+      "total_h2d_mb": 50.331648,
+      "serial_step_ms": 2.872489577081675,
+      "pipelined_step_ms": 2.029209746979177,
+      "speedup_vs_serial": 1.4155705596022605
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 8192,
+      "batch_tokens": 512,
+      "total_h2d_mb": 50.331648,
+      "serial_step_ms": 4.177289665676653,
+      "pipelined_step_ms": 2.4902025858561196,
+      "speedup_vs_serial": 1.677489891546523
+    }
+  ]
+}

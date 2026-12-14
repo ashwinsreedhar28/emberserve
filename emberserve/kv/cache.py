@@ -7,6 +7,8 @@ which slot a token gets; this class only stores and gathers.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 from torch import Tensor
 
@@ -32,6 +34,11 @@ class PagedKVCache:
                                       for _ in range(self.num_layers)]
         self.v_cache: list[Tensor] = [torch.zeros(shape, device=self.device, dtype=dtype)
                                       for _ in range(self.num_layers)]
+        self._prefetch_wait_fn: Callable[[int], None] | None = None
+
+    def set_prefetch_wait(self, fn: Callable[[int], None] | None) -> None:
+        """Install or clear the per-layer async H2D prefetch wait callback."""
+        self._prefetch_wait_fn = fn
 
     # ---- geometry --------------------------------------------------------------
     @property
@@ -53,6 +60,8 @@ class PagedKVCache:
     # ---- write -------------------------------------------------------------------
     def write(self, layer_idx: int, k: Tensor, v: Tensor, slot_mapping: Tensor) -> None:
         """Scatter this step's k/v ([N, Hkv, D]) into physical slots ([N] int64)."""
+        if self._prefetch_wait_fn is not None:
+            self._prefetch_wait_fn(layer_idx)
         slots = slot_mapping.to(device=self.device, dtype=torch.long)
         expected = (slots.numel(), self.num_kv_heads, self.head_dim)
         assert tuple(k.shape) == tuple(v.shape) == expected, (k.shape, v.shape, expected)
@@ -68,6 +77,8 @@ class PagedKVCache:
         Only the first `blocks_needed(context_len)` table entries are read, so a row of a
         -1-padded batch table is accepted.
         """
+        if self._prefetch_wait_fn is not None:
+            self._prefetch_wait_fn(layer_idx)
         n = self.blocks_needed(context_len)
         table = torch.as_tensor(block_table, dtype=torch.long, device=self.device)[:n]
         assert table.numel() == n and bool((table >= 0).all()), "block table too short"
@@ -87,6 +98,8 @@ class PagedKVCache:
         Positions beyond each sequence's context_len hold stale data and are False in
         `valid`; the caller must mask them.
         """
+        if self._prefetch_wait_fn is not None:
+            self._prefetch_wait_fn(layer_idx)
         if isinstance(context_lens, Tensor):
             ctx = context_lens.to(device=self.device, dtype=torch.long)
             max_ctx = int(ctx.max())
@@ -138,6 +151,11 @@ class PagedLatentCache:
         shape = (num_blocks, block_size, self.latent_dim)
         self.latent: list[Tensor] = [torch.zeros(shape, device=self.device, dtype=dtype)
                                      for _ in range(self.num_layers)]
+        self._prefetch_wait_fn: Callable[[int], None] | None = None
+
+    def set_prefetch_wait(self, fn: Callable[[int], None] | None) -> None:
+        """Install or clear the per-layer async H2D prefetch wait callback."""
+        self._prefetch_wait_fn = fn
 
     @property
     def num_slots(self) -> int:
@@ -151,6 +169,8 @@ class PagedLatentCache:
 
     def write(self, layer_idx: int, latent: Tensor, slot_mapping: Tensor) -> None:
         """Scatter this step's latent rows ([N, latent_dim]) into physical slots ([N])."""
+        if self._prefetch_wait_fn is not None:
+            self._prefetch_wait_fn(layer_idx)
         slots = slot_mapping.to(device=self.device, dtype=torch.long)
         assert tuple(latent.shape) == (slots.numel(), self.latent_dim), latent.shape
         self.latent[layer_idx].view(self.num_slots, self.latent_dim).index_copy_(
@@ -158,8 +178,14 @@ class PagedLatentCache:
 
     def gather(self, layer_idx: int, block_table: list[int] | Tensor, context_len: int) -> Tensor:
         """One sequence's latent rows in logical order: [ctx, latent_dim]."""
+        if self._prefetch_wait_fn is not None:
+            self._prefetch_wait_fn(layer_idx)
         n = self.blocks_needed(context_len)
         table = torch.as_tensor(block_table, dtype=torch.long, device=self.device)[:n]
         assert table.numel() == n and bool((table >= 0).all()), "block table too short"
         blocks = self.latent[layer_idx][table]  # [n, block_size, L]
         return blocks.reshape(-1, self.latent_dim)[:context_len]
+
+    def reset(self) -> None:
+        for t in self.latent:
+            t.zero_()

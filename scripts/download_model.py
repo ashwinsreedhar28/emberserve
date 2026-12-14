@@ -12,13 +12,14 @@ from pathlib import Path
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default="Qwen/Qwen2.5-0.5B-Instruct")
+    ap.add_argument("--revision", default=None, help="optional immutable HF commit SHA")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     out = Path(args.out or f"models/{args.repo.split('/')[-1]}")
     from huggingface_hub import snapshot_download
 
     path = snapshot_download(
-        args.repo, local_dir=str(out),
+        args.repo, revision=args.revision, local_dir=str(out),
         # *.py / *.model / *.tiktoken: checkpoints that ship their own tokenizer or modeling
         # code (Moonlight's tiktoken tokenizer, DeepSeek's modeling files).
         allow_patterns=["*.safetensors", "*.json", "merges.txt", "vocab.json", "*.txt",

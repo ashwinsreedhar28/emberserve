@@ -274,6 +274,17 @@ class EngineConfig:
     attn_backend: str = "paged_torch"
     # Feature flags (later phases).
     enable_prefix_caching: bool = False
+    # Two-tier KV cache (L1 GPU HBM + L2 pinned Host DRAM): >0 allocates an L2 slab of
+    # `num_host_blocks` blocks and enables async layer-pipelined H2D restoration on hits.
+    num_host_blocks: int = 0
+    # Storage dtype for L2 Host-DRAM KV blocks: "auto" (same as model dtype), "fp16",
+    # "bf16", "fp32", or "fp8" (channel-centered float8_e4m3fn + 16-bit mean/scales).
+    host_kv_dtype: str = "auto"
+    # Overlap layer `l + 1` H2D KV restore on `kv_prefetch_stream` with layer `l` compute.
+    layer_pipelined_prefetch: bool = True
+    # Stateless rolling chunk-hash DAG lineage inference for mid-turn compaction reclamation
+    # and sleeping sub-agent/tool branch protection in L1/L2 eviction.
+    enable_dag_eviction: bool = False
     enable_cuda_graphs: bool = False
     # Piecewise CUDA graphs for the steps the full-step graph cannot take (prefill and
     # mixed chunked-prefill steps): every layer's projections/norms/MLP replay from graphs

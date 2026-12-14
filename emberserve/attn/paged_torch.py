@@ -87,7 +87,8 @@ class PagedTorchAttentionBackend(AttentionBackend):
     def _decode(self, layer_idx: int, q: Tensor, meta: AttnMetadata) -> Tensor:
         """One query per sequence, fully batched over the padded gathered context."""
         assert all(n == 1 for n in meta.query_lens), "decode step expects query_lens == 1"
-        k, v, valid = self.cache.gather_batch(layer_idx, meta.block_tables, meta.context_lens)
+        ctx_lens = meta.context_lens_t if meta.context_lens_t is not None else meta.context_lens
+        k, v, valid = self.cache.gather_batch(layer_idx, meta.block_tables, ctx_lens)
         groups = self.num_heads // self.num_kv_heads
         kf = k.float().repeat_interleave(groups, dim=2)  # [B, ctx, H, D]
         vf = v.float().repeat_interleave(groups, dim=2)

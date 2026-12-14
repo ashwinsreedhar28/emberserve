@@ -45,6 +45,7 @@ def make_db(
     include_string_ids=True,
     include_runtime=True,
     with_global_pid=False,
+    memcpy_extra_cols=(),
 ):
     db = sqlite3.connect(str(path))
     if include_string_ids:
@@ -96,8 +97,6 @@ def make_db(
         db.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_DRIVER VALUES (?, ?, ?, ?, ?)",
                        [(s, e, tid, cid, DEFAULT_NAMES[n]) for s, e, tid, cid, n in driver])
 
-    gpid_col = ", globalPid INTEGER" if with_global_pid else ""
-    placeholders = "?, ?, ?, ?" if with_global_pid else "?, ?, ?"
     for tbl, rows in (
         ("CUPTI_ACTIVITY_KIND_KERNEL", kernels),
         ("CUPTI_ACTIVITY_KIND_MEMCPY", memcpy),
@@ -105,9 +104,16 @@ def make_db(
         ("CUPTI_ACTIVITY_KIND_GRAPH_TRACE", graph_trace),
     ):
         if tbl in ("CUPTI_ACTIVITY_KIND_KERNEL", "CUPTI_ACTIVITY_KIND_MEMCPY") or rows:
-            db.execute(f"CREATE TABLE {tbl} (start INTEGER, end INTEGER, correlationId INTEGER{gpid_col})")
+            cols_sql = ["start INTEGER", "end INTEGER", "correlationId INTEGER"]
+            if with_global_pid:
+                cols_sql.append("globalPid INTEGER")
+            if tbl == "CUPTI_ACTIVITY_KIND_MEMCPY":
+                for col in memcpy_extra_cols:
+                    cols_sql.append(f"{col} INTEGER")
+            ph = ", ".join("?" for _ in cols_sql)
+            db.execute(f"CREATE TABLE {tbl} ({', '.join(cols_sql)})")
             if rows:
-                db.executemany(f"INSERT INTO {tbl} VALUES ({placeholders})", rows)
+                db.executemany(f"INSERT INTO {tbl} VALUES ({ph})", rows)
     db.commit()
     db.close()
 
@@ -387,3 +393,234 @@ def test_no_decode_ranges_is_a_clear_error(tmp_path):
     make_db(db, [(0, MS, "setup N=1", 1)], [], [])
     with pytest.raises(SystemExit, match="decode N=<batch>"):
         rep.analyze(db)
+
+
+def test_h2d_100_pct_hidden_overlap_on_copy_stream(tmp_path):
+    # Dedicated copy stream (streamId=14) prefetches KV H2D (copyKind=1, 512 KiB) completely
+    # underneath active compute (step 1: kernel on stream 7; step 2: cross-step + graph trace).
+    tid = (1 << 24) | 10
+    gpid = 1 << 24
+    steps = [
+        (10 * MS, 11 * MS, "decode N=16", tid),
+        (20 * MS, 21 * MS, "decode N=16", tid),
+        (30 * MS, 31 * MS, "decode N=16", tid),
+    ]
+    api = [
+        (int(10.1 * MS), int(10.2 * MS), tid, 1, "cudaLaunchKernel_v7000"),
+        (int(10.2 * MS), int(10.3 * MS), tid, 2, "cudaMemcpyAsync_v3020"),
+        (int(20.1 * MS), int(20.2 * MS), tid, 3, "cudaMemcpyAsync_v3020"),
+        (int(20.2 * MS), int(20.3 * MS), tid, 4, "cudaGraphLaunch_v10000"),
+        (int(30.1 * MS), int(30.2 * MS), tid, 5, "cudaGraphLaunch_v10000"),
+    ]
+    kernels = [(12 * MS, 20 * MS, 1, gpid)]
+    graph_trace = [(21 * MS, 29 * MS, 4, gpid), (31 * MS, 39 * MS, 5, gpid)]
+    # Step 1 H2D [13, 17] is inside step 1 kernel [12, 20].
+    # Step 2 H2D [18, 20] + [22, 24] overlaps step 1 kernel [18, 20] and step 2 graph [22, 24].
+    memcpy = [
+        (13 * MS, 17 * MS, 2, gpid, rep.MEMCPY_KIND_HTOD, 524_288, 14),
+        (18 * MS, 20 * MS, 3, gpid, rep.MEMCPY_KIND_HTOD, 262_144, 14),
+        (22 * MS, 24 * MS, 3, gpid, rep.MEMCPY_KIND_HTOD, 262_144, 14),
+    ]
+    db = tmp_path / "hidden_h2d.sqlite"
+    make_db(
+        db, steps, api=api, kernels=kernels, memcpy=memcpy, graph_trace=graph_trace,
+        with_global_pid=True, memcpy_extra_cols=("copyKind", "bytes", "streamId"),
+    )
+
+    r = rep.analyze(db)[16]
+
+    assert r["steps"] == 2
+    assert r["h2d_kv_ms"] == pytest.approx(4.0)
+    assert r["d2h_kv_ms"] == pytest.approx(0.0)
+    assert r["h2d_exposed_stall_ms"] == pytest.approx(0.0)
+    assert r["h2d_overlap_pct"] == pytest.approx(100.0)
+    assert r["h2d_kv_bytes"] == 524_288
+    assert r["copy_streams"] == 1
+
+
+def test_h2d_partial_overlap_with_kernels_and_graphs(tmp_path):
+    # Step 1: H2D [10, 14] (4 ms), kernel [12, 20] -> 2 ms exposed, 2 ms overlapped.
+    # Step 2: H2D [21, 25] (4 ms), graph_trace [22, 29] -> 1 ms exposed, 3 ms overlapped.
+    # Aggregate across measured steps 1 & 2: 5 ms of 8 ms H2D overlapped = 62.5%.
+    tid = (3 << 24) | 1
+    gpid = 3 << 24
+    steps = [
+        (10 * MS, 11 * MS, "decode N=8", tid),
+        (20 * MS, 21 * MS, "decode N=8", tid),
+        (30 * MS, 31 * MS, "decode N=8", tid),
+    ]
+    api = [
+        (int(10.1 * MS), int(10.2 * MS), tid, 1, "cudaMemcpyAsync_v3020"),
+        (int(10.3 * MS), int(10.4 * MS), tid, 2, "cudaLaunchKernel_v7000"),
+        (int(20.1 * MS), int(20.2 * MS), tid, 3, "cudaMemcpyAsync_v3020"),
+        (int(20.3 * MS), int(20.4 * MS), tid, 4, "cudaGraphLaunch_v10000"),
+        (int(30.1 * MS), int(30.2 * MS), tid, 5, "cudaGraphLaunch_v10000"),
+    ]
+    kernels = [(12 * MS, 20 * MS, 2, gpid)]
+    graph_trace = [(22 * MS, 29 * MS, 4, gpid), (31 * MS, 38 * MS, 5, gpid)]
+    memcpy = [
+        (10 * MS, 14 * MS, 1, gpid, rep.MEMCPY_KIND_HTOD, 262_144, 21),
+        (21 * MS, 25 * MS, 3, gpid, rep.MEMCPY_KIND_HTOD, 262_144, 21),
+    ]
+    db = tmp_path / "partial_h2d.sqlite"
+    make_db(
+        db, steps, api=api, kernels=kernels, memcpy=memcpy, graph_trace=graph_trace,
+        with_global_pid=True, memcpy_extra_cols=("copyKind", "bytes", "streamId"),
+    )
+
+    r = rep.analyze(db)[8]
+
+    assert r["steps"] == 2
+    assert r["h2d_kv_ms"] == pytest.approx(4.0)
+    assert r["d2h_kv_ms"] == pytest.approx(0.0)
+    assert r["h2d_exposed_stall_ms"] == pytest.approx(1.5)  # median(2.0, 1.0)
+    assert r["h2d_overlap_pct"] == pytest.approx(62.5)      # (8.0 - 3.0) / 8.0
+
+
+def test_h2d_serialized_stall_and_memset_does_not_hide_stall(tmp_path):
+    # Serialized H2D [11, 14] before kernel [14, 20] on stream 7, with a concurrent memset
+    # [11, 13]: memset is not a compute kernel or graph trace, so all 3 ms are exposed stall.
+    tid = (1 << 24) | 5
+    gpid = 1 << 24
+    steps = [
+        (10 * MS, 11 * MS, "decode N=4", tid),
+        (20 * MS, 21 * MS, "decode N=4", tid),
+    ]
+    api = [
+        (int(10.1 * MS), int(10.2 * MS), tid, 1, "cudaMemcpyAsync_v3020"),
+        (int(10.2 * MS), int(10.3 * MS), tid, 2, "cudaMemsetAsync_v3020"),
+        (int(10.4 * MS), int(10.5 * MS), tid, 3, "cudaLaunchKernel_v7000"),
+        (int(20.1 * MS), int(20.2 * MS), tid, 4, "cudaLaunchKernel_v7000"),
+    ]
+    memcpy = [(11 * MS, 14 * MS, 1, gpid, rep.MEMCPY_KIND_HTOD, 1_048_576, 7)]
+    memset = [(11 * MS, 13 * MS, 2, gpid)]
+    kernels = [(14 * MS, 20 * MS, 3, gpid), (22 * MS, 28 * MS, 4, gpid)]
+    db = tmp_path / "serial_h2d.sqlite"
+    make_db(
+        db, steps, api=api, kernels=kernels, memcpy=memcpy, memset=memset,
+        with_global_pid=True, memcpy_extra_cols=("copyKind", "bytes", "streamId"),
+    )
+
+    r = rep.analyze(db)[4]
+
+    assert r["h2d_kv_ms"] == pytest.approx(3.0)
+    assert r["d2h_kv_ms"] == pytest.approx(0.0)
+    assert r["h2d_exposed_stall_ms"] == pytest.approx(3.0)
+    assert r["h2d_overlap_pct"] == pytest.approx(0.0)
+
+
+def test_d2h_spill_min_kv_bytes_and_other_pid_isolation(tmp_path):
+    # Concurrent D2H eviction spill (copyKind=2), D2D copy (copyKind=8), tiny 64B metadata
+    # H2D copy, and another process's kernel running during H2D:
+    # - D2H and other-process kernels must not mask Process 1's exposed H2D stall.
+    # - D2D must count in busy_ms/ops but not in h2d_kv_ms or d2h_kv_ms.
+    # - min_kv_bytes=4096 filters out the 64B metadata H2D copy while keeping KV traffic.
+    tid_p1 = (1 << 24) | 1
+    tid_p2 = (2 << 24) | 1
+    gpid_p1 = 1 << 24
+    gpid_p2 = 2 << 24
+    steps = [
+        (10 * MS, 11 * MS, "decode N=32", tid_p1),
+        (20 * MS, 21 * MS, "decode N=32", tid_p1),
+    ]
+    api = [
+        (int(10.05 * MS), int(10.10 * MS), tid_p1, 10, "cudaMemcpyAsync_v3020"),  # 64B meta H2D
+        (int(10.15 * MS), int(10.20 * MS), tid_p1, 1, "cudaMemcpyAsync_v3020"),   # 256KiB KV H2D
+        (int(10.25 * MS), int(10.30 * MS), tid_p1, 2, "cudaMemcpyAsync_v3020"),   # 512KiB KV D2H
+        (int(10.35 * MS), int(10.40 * MS), tid_p1, 3, "cudaMemcpyAsync_v3020"),   # D2D (kind=8)
+        (int(10.45 * MS), int(10.50 * MS), tid_p1, 4, "cudaLaunchKernel_v7000"),
+        (int(20.10 * MS), int(20.20 * MS), tid_p1, 5, "cudaLaunchKernel_v7000"),
+        (int(10.10 * MS), int(10.20 * MS), tid_p2, 1, "cudaLaunchKernel_v7000"),  # other pid
+    ]
+    memcpy = [
+        (int(10.8 * MS), int(10.9 * MS), 10, gpid_p1, rep.MEMCPY_KIND_HTOD, 64, 7),
+        (11 * MS, 13 * MS, 1, gpid_p1, rep.MEMCPY_KIND_HTOD, 262_144, 14),
+        (11 * MS, int(13.5 * MS), 2, gpid_p1, rep.MEMCPY_KIND_DTOH, 524_288, 15),
+        (13 * MS, 14 * MS, 3, gpid_p1, 8, 131_072, 7),  # DTOD = 8
+    ]
+    kernels = [
+        (14 * MS, 19 * MS, 4, gpid_p1),
+        (22 * MS, 27 * MS, 5, gpid_p1),
+        (11 * MS, 13 * MS, 1, gpid_p2),  # pid 2 active during pid 1's H2D [11, 13]
+    ]
+    db = tmp_path / "d2h_and_filters.sqlite"
+    make_db(
+        db, steps, api=api, kernels=kernels, memcpy=memcpy,
+        with_global_pid=True, memcpy_extra_cols=("copyKind", "bytes", "streamId"),
+    )
+
+    r_all = rep.analyze(db)[32]
+    assert r_all["h2d_kv_ms"] == pytest.approx(2.1)
+    assert r_all["d2h_kv_ms"] == pytest.approx(2.5)
+    assert r_all["h2d_exposed_stall_ms"] == pytest.approx(2.1)
+    assert r_all["h2d_overlap_pct"] == pytest.approx(0.0)
+    assert r_all["ops"] == 5
+
+    r_kv = rep.analyze(db, min_kv_bytes=4096)[32]
+    assert r_kv["h2d_kv_ms"] == pytest.approx(2.0)
+    assert r_kv["d2h_kv_ms"] == pytest.approx(2.5)
+    assert r_kv["h2d_exposed_stall_ms"] == pytest.approx(2.0)
+    assert r_kv["h2d_kv_bytes"] == 262_144
+    assert r_kv["d2h_kv_bytes"] == 524_288
+    assert r_kv["copy_streams"] == 2
+    assert r_kv["ops"] == 5  # filtered metadata copy still counts in overall step ops/busy
+
+    r_s14 = rep.analyze(db, min_kv_bytes=4096, kv_stream_id=14)[32]
+    assert r_s14["h2d_kv_ms"] == pytest.approx(2.0)
+    assert r_s14["d2h_kv_ms"] == pytest.approx(0.0)
+
+
+def test_legacy_column_light_memcpy_schema_reports_zero_kv_metrics(tmp_path):
+    # Minimal 3-column CUPTI_ACTIVITY_KIND_MEMCPY (start, end, correlationId): no copyKind,
+    # bytes, streamId, or globalPid. Must remain backwards-compatible and report 0 KV metrics.
+    steps = [(10 * MS, 11 * MS, "decode N=2", 1), (20 * MS, 21 * MS, "decode N=2", 1)]
+    api = [
+        (int(10.1 * MS), int(10.2 * MS), 1, 1, "cudaMemcpyAsync_v3020"),
+        (int(10.3 * MS), int(10.4 * MS), 1, 2, "cudaLaunchKernel_v7000"),
+        (int(20.1 * MS), int(20.2 * MS), 1, 3, "cudaLaunchKernel_v7000"),
+    ]
+    memcpy = [(11 * MS, 13 * MS, 1)]
+    kernels = [(12 * MS, 16 * MS, 2), (22 * MS, 26 * MS, 3)]
+    db = tmp_path / "legacy_memcpy.sqlite"
+    make_db(db, steps, api=api, kernels=kernels, memcpy=memcpy)
+
+    r = rep.analyze(db)[2]
+
+    assert r["busy_ms"] == pytest.approx(5.0)  # union([11, 13], [12, 16])
+    assert r["h2d_kv_ms"] == pytest.approx(0.0)
+    assert r["d2h_kv_ms"] == pytest.approx(0.0)
+    assert r["h2d_exposed_stall_ms"] == pytest.approx(0.0)
+    assert r["h2d_overlap_pct"] == pytest.approx(0.0)
+    assert r["h2d_kv_bytes"] == 0
+    assert r["d2h_kv_bytes"] == 0
+    assert r["copy_streams"] == 0
+
+
+def test_cli_main_writes_json_with_copy_overlap_columns(tmp_path, monkeypatch, capsys):
+    tid = (1 << 24) | 2
+    gpid = 1 << 24
+    db = tmp_path / "cli.sqlite"
+    out_json = tmp_path / "cli.json"
+    make_db(
+        db,
+        steps=[(10 * MS, 11 * MS, "decode N=8", tid), (20 * MS, 21 * MS, "decode N=8", tid)],
+        api=[
+            (int(10.1 * MS), int(10.2 * MS), tid, 1, "cudaMemcpyAsync_v3020"),
+            (int(10.2 * MS), int(10.3 * MS), tid, 2, "cudaLaunchKernel_v7000"),
+            (int(20.1 * MS), int(20.2 * MS), tid, 3, "cudaLaunchKernel_v7000"),
+        ],
+        kernels=[(12 * MS, 18 * MS, 2, gpid), (22 * MS, 28 * MS, 3, gpid)],
+        memcpy=[(11 * MS, 15 * MS, 1, gpid, rep.MEMCPY_KIND_HTOD, 131_072, 12)],
+        with_global_pid=True,
+        memcpy_extra_cols=("copyKind", "bytes", "streamId"),
+    )
+    monkeypatch.setattr(sys, "argv", ["nsys_step_report.py", str(db), "--json", str(out_json)])
+    assert rep.main() == 0
+    stdout = capsys.readouterr().out
+    assert "h2d_exposed_stall_ms" in stdout
+    assert "h2d_overlap_pct" in stdout
+    import json
+    payload = json.loads(out_json.read_text())
+    assert payload["8"]["h2d_kv_ms"] == pytest.approx(4.0)
+    assert payload["8"]["h2d_exposed_stall_ms"] == pytest.approx(1.0)
+    assert payload["8"]["h2d_overlap_pct"] == pytest.approx(75.0)

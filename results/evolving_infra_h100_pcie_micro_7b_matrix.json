@@ -1,0 +1,256 @@
+{
+  "kind": "bench_pcie_kv_overlap",
+  "mode": "cuda",
+  "model": "qwen2.5-7b",
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "interconnect": {
+    "name": "pcie_gen5_x16",
+    "raw_unidirectional_gbps": 63.015,
+    "sustained_h2d_gbps": 55.0,
+    "dma_launch_us": 2.0
+  },
+  "link_bw_override_gbps": null,
+  "cross_step_layer0": false,
+  "rows": [
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 4096,
+      "batch_tokens": 1,
+      "total_h2d_mb": 234.881024,
+      "serial_step_ms": 7.778525507698457,
+      "pipelined_step_ms": 4.39152631831045,
+      "speedup_vs_serial": 1.7712578597709705
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 4096,
+      "batch_tokens": 64,
+      "total_h2d_mb": 234.881024,
+      "serial_step_ms": 7.856147499599804,
+      "pipelined_step_ms": 4.414028332879146,
+      "speedup_vs_serial": 1.7798135641951038
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 4096,
+      "batch_tokens": 512,
+      "total_h2d_mb": 234.881024,
+      "serial_step_ms": 10.239029516621182,
+      "pipelined_step_ms": 6.303469165383528,
+      "speedup_vs_serial": 1.624348314869277
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 4096,
+      "batch_tokens": 2048,
+      "total_h2d_mb": 234.881024,
+      "serial_step_ms": 26.98189051200946,
+      "pipelined_step_ms": 24.07931648970892,
+      "speedup_vs_serial": 1.1205422098895976
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 16384,
+      "batch_tokens": 1,
+      "total_h2d_mb": 939.524096,
+      "serial_step_ms": 20.509775747389842,
+      "pipelined_step_ms": 17.107760669508327,
+      "speedup_vs_serial": 1.198858000389556
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 16384,
+      "batch_tokens": 64,
+      "total_h2d_mb": 939.524096,
+      "serial_step_ms": 20.57366641626383,
+      "pipelined_step_ms": 17.124714407448966,
+      "speedup_vs_serial": 1.201402016217837
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 16384,
+      "batch_tokens": 512,
+      "total_h2d_mb": 939.524096,
+      "serial_step_ms": 22.97774733354648,
+      "pipelined_step_ms": 17.099407908972353,
+      "speedup_vs_serial": 1.343774442709777
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 16384,
+      "batch_tokens": 2048,
+      "total_h2d_mb": 939.524096,
+      "serial_step_ms": 39.094626321457326,
+      "pipelined_step_ms": 23.847399085449677,
+      "speedup_vs_serial": 1.6393664642996912
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 32768,
+      "batch_tokens": 1,
+      "total_h2d_mb": 1879.048192,
+      "serial_step_ms": 37.45693699844802,
+      "pipelined_step_ms": 34.032266664629184,
+      "speedup_vs_serial": 1.1006300981232675
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 32768,
+      "batch_tokens": 64,
+      "total_h2d_mb": 1879.048192,
+      "serial_step_ms": 37.53985340396563,
+      "pipelined_step_ms": 34.01629283325747,
+      "speedup_vs_serial": 1.1035844966404806
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 32768,
+      "batch_tokens": 512,
+      "total_h2d_mb": 1879.048192,
+      "serial_step_ms": 39.89089891547337,
+      "pipelined_step_ms": 34.01987999677658,
+      "speedup_vs_serial": 1.172576120763891
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp16",
+      "context_len": 32768,
+      "batch_tokens": 2048,
+      "total_h2d_mb": 1879.048192,
+      "serial_step_ms": 55.84810701354096,
+      "pipelined_step_ms": 34.074539241070546,
+      "speedup_vs_serial": 1.6389981569061516
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 4096,
+      "batch_tokens": 1,
+      "total_h2d_mb": 117.440512,
+      "serial_step_ms": 5.651895015034825,
+      "pipelined_step_ms": 3.6599221639335155,
+      "speedup_vs_serial": 1.5442664520931857
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 4096,
+      "batch_tokens": 64,
+      "total_h2d_mb": 117.440512,
+      "serial_step_ms": 5.7277098336877925,
+      "pipelined_step_ms": 3.7003005854785442,
+      "speedup_vs_serial": 1.5479039341197336
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 4096,
+      "batch_tokens": 512,
+      "total_h2d_mb": 117.440512,
+      "serial_step_ms": 8.19328632981827,
+      "pipelined_step_ms": 6.229052921601881,
+      "speedup_vs_serial": 1.3153341981418356
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 4096,
+      "batch_tokens": 2048,
+      "total_h2d_mb": 117.440512,
+      "serial_step_ms": 25.641602910278987,
+      "pipelined_step_ms": 23.884311667643487,
+      "speedup_vs_serial": 1.0735751260948472
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 16384,
+      "batch_tokens": 1,
+      "total_h2d_mb": 469.762048,
+      "serial_step_ms": 12.02310158017402,
+      "pipelined_step_ms": 8.586148401567092,
+      "speedup_vs_serial": 1.4002904466430648
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 16384,
+      "batch_tokens": 64,
+      "total_h2d_mb": 469.762048,
+      "serial_step_ms": 12.09852600004524,
+      "pipelined_step_ms": 8.585655246861279,
+      "speedup_vs_serial": 1.409155813060184
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 16384,
+      "batch_tokens": 512,
+      "total_h2d_mb": 469.762048,
+      "serial_step_ms": 14.490983739960939,
+      "pipelined_step_ms": 8.59352406890442,
+      "speedup_vs_serial": 1.686267894727428
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 16384,
+      "batch_tokens": 2048,
+      "total_h2d_mb": 469.762048,
+      "serial_step_ms": 30.817997738874208,
+      "pipelined_step_ms": 23.950462501185637,
+      "speedup_vs_serial": 1.286739149081092
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 32768,
+      "batch_tokens": 1,
+      "total_h2d_mb": 939.524096,
+      "serial_step_ms": 20.510031337228913,
+      "pipelined_step_ms": 17.114509246312082,
+      "speedup_vs_serial": 1.19840020196013
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 32768,
+      "batch_tokens": 64,
+      "total_h2d_mb": 939.524096,
+      "serial_step_ms": 20.586312651478995,
+      "pipelined_step_ms": 17.123240414851654,
+      "speedup_vs_serial": 1.202243976766435
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 32768,
+      "batch_tokens": 512,
+      "total_h2d_mb": 939.524096,
+      "serial_step_ms": 22.97764300601557,
+      "pipelined_step_ms": 17.08463201066479,
+      "speedup_vs_serial": 1.344930519526096
+    },
+    {
+      "mode": "cuda",
+      "kv_dtype": "fp8",
+      "context_len": 32768,
+      "batch_tokens": 2048,
+      "total_h2d_mb": 939.524096,
+      "serial_step_ms": 38.9460496759663,
+      "pipelined_step_ms": 23.96390858727197,
+      "speedup_vs_serial": 1.6251960540632275
+    }
+  ]
+}

@@ -125,3 +125,49 @@ def test_speculative_decoding_matches_greedy_on_cuda(piecewise):
     assert gen(eng, ps, max_tokens=20) == ref
     assert eng.spec_drafted > 0
     assert eng.block_manager.num_free_blocks == eng.block_manager.num_blocks
+
+
+def test_symmetric_pd_bursts_and_l2_prefetch_preserve_cuda_graphs():
+    """PR 2 + PR 3 on CUDA: interleaved VL-JEPA prefill bursts and L2 pinned Host-DRAM
+    prefetches inside one worker loop never recapture CUDAGraphRunner and match eager."""
+    g = torch.Generator().manual_seed(91)
+    shared = torch.randint(2, CFG.vocab_size, (BLOCK,), generator=g).tolist()
+    bg = [shared + torch.randint(2, CFG.vocab_size, (15,), generator=g).tolist() for _ in range(4)]
+    burst = [torch.randint(2, CFG.vocab_size, (BLOCK + 40,), generator=g).tolist() for _ in range(2)]
+    all_ps = bg + burst
+    ref = gen(make_engine(False, num_blocks=32), all_ps, max_tokens=10)
+
+    model = Qwen2ForCausalLM(CFG)
+    reset_parameters_deterministic(model, 0)
+    model = model.to("cuda", torch.float16)
+    ecfg = EngineConfig(
+        device="cuda", dtype=torch.float16, block_size=BLOCK, num_gpu_blocks=16,
+        num_host_blocks=32, host_kv_dtype="fp16", layer_pipelined_prefetch=True,
+        enable_prefix_caching=True, enable_dag_eviction=True, enable_cuda_graphs=True,
+        enable_chunked_prefill=True, async_scheduling=True,
+        max_num_seqs=32, max_num_batched_tokens=512, max_model_len=1024,
+        attn_backend="paged_flash",
+    )
+    eng = LLMEngine(model, CFG, ecfg, tokenizer=None)
+    assert eng.host_cache is not None and eng.host_cache.pin is True
+    sp = SamplingParams.greedy(10, ignore_eos=True)
+    outs: dict[str, list[int]] = {}
+    for i, p in enumerate(bg):
+        eng.add_request(f"p-{i}", p, sp)
+    for _ in range(4):
+        for o in eng.step():
+            if o.finished:
+                outs[o.request_id] = o.output_token_ids
+    for j, p in enumerate(burst):
+        eng.add_request(f"p-{len(bg) + j}", p, sp)
+    while eng.has_unfinished_requests():
+        for o in eng.step():
+            if o.finished:
+                outs[o.request_id] = o.output_token_ids
+
+    pd = eng.pd_stats()
+    assert pd["graph_captures"] == 1
+    assert pd["graph_replays"] > 0
+    assert pd["pd_transitions"] >= 2
+    assert pd["graph_addresses_intact"] is True
+    assert [outs[f"p-{k}"] for k in range(len(all_ps))] == ref

@@ -1,0 +1,262 @@
+{
+  "schema_version": "1.0.0",
+  "project": "emberserve",
+  "branch": "evolving-infra-node",
+  "base_commits": {
+    "opt_host_step": "873e204",
+    "nsys_step_profile": "4d6f00c"
+  },
+  "artifact_serialization_policy": {
+    "tensor_format": ".safetensors",
+    "manifest_signature_format": ".sig.json (Ed25519)",
+    "forbid_pickle": true,
+    "forbidden_extensions": [
+      ".pkl",
+      ".pickle",
+      ".joblib"
+    ]
+  },
+  "models": {
+    "Qwen/Qwen2.5-0.5B-Instruct": {
+      "hf_repo": "Qwen/Qwen2.5-0.5B-Instruct",
+      "commit_sha": "7ae557604adf67be50417f59c2c2f167def9a775",
+      "gated": false,
+      "anonymous_http_status": 200,
+      "role": "smoke_and_graph_verification"
+    },
+    "Qwen/Qwen2.5-7B-Instruct": {
+      "hf_repo": "Qwen/Qwen2.5-7B-Instruct",
+      "commit_sha": "a09a35458c702b33eeacc393d103063234e8bc28",
+      "gated": false,
+      "anonymous_http_status": 200,
+      "role": "primary_pcie_gen5_kv_tiering_benchmark"
+    }
+  },
+  "datasets": {
+    "nebius/SWE-agent-trajectories": {
+      "hf_repo": "nebius/SWE-agent-trajectories",
+      "commit_sha": "68195a1450865274106246d0d0296a1d6807b88e",
+      "license": "cc-by-4.0",
+      "gated": false,
+      "anonymous_http_status": 200,
+      "local_root": "/Users/ashwinsreedhar/development/warmtier/data/nebius",
+      "schema_invariants": {
+        "row_id_field": "instance_id",
+        "turns_field": "trajectory",
+        "turn_struct_fields": [
+          "cutoff_date",
+          "mask",
+          "role",
+          "system_prompt",
+          "text"
+        ],
+        "system_turn_extraction": "turn['system_prompt'] when turn['role'] == 'system' (turn['text'] is empty on turn 0); turn['text'] when turn['role'] in ('user', 'ai')"
+      },
+      "files": [
+        {
+          "path": "data/train-00000-of-00012.parquet",
+          "size_bytes": 89182938,
+          "sha256": "5a395e8c7bb8ddc4b8f4d268506b3a0e2cf9b5ec3922600117322fe788067a13"
+        },
+        {
+          "path": "data/train-00001-of-00012.parquet",
+          "size_bytes": 94796688,
+          "sha256": "fca106cce0f09891c2fadc032fb304da9ae5a7c31d2a39eb7ec70a7bdd4a9882"
+        },
+        {
+          "path": "data/train-00002-of-00012.parquet",
+          "size_bytes": 91137587,
+          "sha256": "fc28c2ab014c6c90d72026dda9cf8753e37b4b7b128c05c4232980cdcc99f3f7"
+        },
+        {
+          "path": "data/train-00003-of-00012.parquet",
+          "size_bytes": 96591990,
+          "sha256": "b6a4e13118de1792b383c077bf6023881a9ff5d4c171a75e767ffb5ad7c037c5"
+        },
+        {
+          "path": "data/train-00004-of-00012.parquet",
+          "size_bytes": 92560283,
+          "sha256": "d1a8d8d3bafbfd589d32a42d4b0a321f107d9aab170e3dc2f749b0f252a958c5"
+        },
+        {
+          "path": "data/train-00005-of-00012.parquet",
+          "size_bytes": 99091960,
+          "sha256": "c507212cd721512240a1bb87a8554bb7b429a9c03649c1473eb3d9e4673e6aca"
+        },
+        {
+          "path": "data/train-00006-of-00012.parquet",
+          "size_bytes": 85410328,
+          "sha256": "fcad81ec5704cb2dc8502a70a1a6cd86a7032227d8de7a613d904636ee53337c"
+        },
+        {
+          "path": "data/train-00007-of-00012.parquet",
+          "size_bytes": 94992382,
+          "sha256": "65547ce464ae1bbff550eacfcfec251ee1cb9b439744389a66bb97a8d5aa1cdb"
+        },
+        {
+          "path": "data/train-00008-of-00012.parquet",
+          "size_bytes": 93467561,
+          "sha256": "bfbd9a58fc9494b49ebd73d5f5e6836a72ae557cbc7ee59d2b2e3f91e3d44027"
+        },
+        {
+          "path": "data/train-00009-of-00012.parquet",
+          "size_bytes": 93395224,
+          "sha256": "8b4c45d8811f0fbbbc5fc46157312ddccb010c439d9e18289ae3ca3e5387ff09"
+        },
+        {
+          "path": "data/train-00010-of-00012.parquet",
+          "size_bytes": 88668958,
+          "sha256": "419e02daa099343e73d45d298b64e574ee012398ebbe19e5798526e5f1336b12"
+        },
+        {
+          "path": "data/train-00011-of-00012.parquet",
+          "size_bytes": 95071802,
+          "sha256": "7c3ccb843bab5457e29a82d9a36a3d59b8e1778c1d97324643c5f85a0d3f9492"
+        }
+      ],
+      "split_group_separator": "__",
+      "calibration_instance_ids": [
+        "AnalogJ__lexicon-336",
+        "Azure__azure-functions-python-worker-890",
+        "Melevir__cognitive_complexity-15",
+        "PyCQA__pyflakes-761",
+        "RDFLib__rdflib-1130",
+        "ReproNim__reproman-518",
+        "ShawHahnLab__igseq-2",
+        "TACC__agavepy-62",
+        "TheFriendlyCoder__pyjen-113",
+        "absent1706__sqlalchemy-mixins-108"
+      ],
+      "evaluation_instance_ids": [
+        "ahawker__ulid-59",
+        "airspeed-velocity__asv-702",
+        "asottile__pyupgrade-142",
+        "asottile__pyupgrade-147",
+        "asottile__pyupgrade-347",
+        "asottile__pyupgrade-545",
+        "asottile__pyupgrade-890",
+        "auth0__auth0-python-477",
+        "aws-cloudformation__cloudformation-cli-python-plugin-236",
+        "benjamincorcoran__sasdocs-41",
+        "bihealth__biomedsheets-23",
+        "casbin__pycasbin-53",
+        "cytomining__pycytominer-62",
+        "dask__dask-jobqueue-563",
+        "delph-in__pydelphin-362",
+        "fairlearn__fairlearn-896",
+        "geopandas__geopandas-3240",
+        "google__latexify_py-67",
+        "google__mobly-472",
+        "hugovk__pypistats-41"
+      ]
+    },
+    "nvidia/Open-SWE-Traces": {
+      "hf_repo": "nvidia/Open-SWE-Traces",
+      "commit_sha": "ff9795fd83e47a856aacbbe8c3775ba5ec3100c8",
+      "gated": false,
+      "anonymous_http_status": 200,
+      "local_root": "/Users/ashwinsreedhar/development/warmtier/data/silver/claudecode",
+      "schema_invariants": {
+        "row_id_field": "instance",
+        "runs_fields": [
+          "run",
+          "instance",
+          "repo",
+          "model",
+          "resolved",
+          "exit",
+          "n_calls",
+          "system_chars",
+          "task_chars",
+          "assistant_chars",
+          "observation_chars",
+          "prefill_chars_no_cache"
+        ]
+      },
+      "files": [
+        {
+          "path": "views_all.parquet",
+          "size_bytes": 15781882,
+          "sha256": "b32d82e8b085bd96f078966ed6fba790c3c53ab483dfc398dfcb500de4d28176"
+        },
+        {
+          "path": "runs/00000.parquet",
+          "size_bytes": 172548,
+          "sha256": "57dc5658d9dd30fb673c0a9f3bf88db52cbdeb52964309d1c3e693fba85645ea"
+        },
+        {
+          "path": "chunks/00000.parquet",
+          "sha256": "514557137c1a0170a0c1d097562909f87a04a814cfeebcff26eb640e6c14df3e"
+        },
+        {
+          "path": "views/00000.parquet",
+          "sha256": "ef8340f4b171c950c090009ca02d705518f180d4ca3db60764d471a9709a539b"
+        }
+      ],
+      "split_group_separator": "_",
+      "calibration_instance_ids": [
+        "adamchainz_django-cors-headers_pr397",
+        "adamchainz_flake8-comprehensions_pr202",
+        "adamchainz_flake8-no-pep420_pr103",
+        "adamtheturtle_doccmd_pr345",
+        "adamtheturtle_sybil-extras_pr342",
+        "adamtheturtle_sybil-extras_pr354",
+        "aio-libs_aiozipkin_pr16",
+        "aio-libs_aiozipkin_pr40",
+        "aiven_aiven-client_pr2",
+        "andialbrecht_sqlparse_pr553",
+        "ansys_pyfluent_pr311",
+        "app-sre_qontract-reconcile_pr10"
+      ],
+      "evaluation_instance_ids": [
+        "aws_aws-encryption-sdk-cli_pr47",
+        "aws_aws-encryption-sdk-cli_pr55",
+        "awslabs_kinesis-aggregation_pr124",
+        "awslabs_serverless-application-model_pr2242",
+        "backstage_mkdocs-techdocs-core_pr279",
+        "bambinos_formulae_pr49",
+        "bambinos_formulae_pr81",
+        "barrust_pyprobables_pr5",
+        "barrust_pyprobables_pr68",
+        "barrust_pyprobables_pr70",
+        "barrust_pyprobables_pr84",
+        "bastibe_python-soundfile_pr200",
+        "bastibe_python-soundfile_pr39",
+        "bastikr_boolean.py_pr48",
+        "bdraco_bluetooth-data-tools_pr99",
+        "beetbox_beets_pr3702",
+        "beetbox_beets_pr3711",
+        "beetbox_beets_pr3765",
+        "beetbox_beets_pr3831",
+        "beetbox_beets_pr3995"
+      ]
+    }
+  },
+  "statistical_invariants": {
+    "kl_divergence_metric": "exact_float64_full_vocabulary_kl",
+    "forbid_topk_kl_as_upper_bound": true,
+    "paired_comparison": "paired_median_iqr_and_bootstrap_95ci",
+    "split_repo_owner_overlap_pct": 0.0
+  },
+  "runpod_budget_guard": {
+    "loaded_account_balance_usd": 59.67,
+    "hard_client_balance_reserve_floor_usd": 15.0,
+    "usable_budget_usd": 44.67,
+    "min_cuda_version": "12.8",
+    "cloud_type": "SECURE",
+    "smoke_gpu_tier": [
+      "NVIDIA GeForce RTX 4090",
+      "NVIDIA L40S",
+      "NVIDIA A100-SXM4-80GB"
+    ],
+    "primary_pcie_gen5_gpu_tier": [
+      "NVIDIA H100 PCIe",
+      "NVIDIA H100 NVL",
+      "NVIDIA H100 80GB HBM3"
+    ],
+    "teardown_command": "runpodctl pod remove",
+    "forbid_stop_only_teardown": true,
+    "touch_sibling_pods": false,
+    "touch_sibling_volumes": false
+  }
+}

@@ -36,6 +36,7 @@ from emberserve.config import EngineConfig, ModelConfig
 from emberserve.devutil import index_tensor
 from emberserve.kv.block_manager import BlockManager
 from emberserve.kv.cache import PagedKVCache
+from emberserve.kv.l2_cache import HostKVCache
 from emberserve.model.qwen2 import Qwen2ForCausalLM
 from emberserve.model.weights import load_model
 from emberserve.sampling import Sampler, check_stop
@@ -114,6 +115,8 @@ class StepPlan:
     fill_src: list[int] = field(default_factory=list)
     logit_rows: list[int] = field(default_factory=list)
     pending_identity: bool = False
+    d2h_pairs: list[tuple[int, int]] = field(default_factory=list)
+    h2d_pairs: list[tuple[int, int]] = field(default_factory=list)
 
 
 KV_WORKSPACE_BYTES = 1 << 30  # graph mempool, allocator slack, sampler scratch, Triton/cuBLAS
@@ -246,6 +249,8 @@ class LLMEngine:
         if engine_config.attn_backend == "naive":
             # The naive backend has no shared physical blocks, so prefix reuse is impossible.
             engine_config.enable_prefix_caching = False
+            engine_config.num_host_blocks = 0
+            engine_config.enable_dag_eviction = False
         # CUDA graphs need one scratch KV block the BlockManager never hands out
         # (padding rows of a graph bucket write their k/v there). See attn/cuda_graphs.py.
         use_graphs = (engine_config.enable_cuda_graphs and self.device.type == "cuda"
@@ -258,6 +263,16 @@ class LLMEngine:
                                           engine_config.block_size)
         self.scheduler = Scheduler(engine_config, self.block_manager)
         self.backend: AttentionBackend = self._make_backend(num_blocks)
+        self.host_cache: HostKVCache | None = None
+        if engine_config.num_host_blocks > 0 and hasattr(self.backend, "cache"):
+            self.host_cache = HostKVCache(
+                self.local_config,
+                engine_config.num_host_blocks,
+                engine_config.block_size,
+                l1_device=self.device,
+                l1_dtype=self.dtype,
+                host_kv_dtype=engine_config.host_kv_dtype,
+            )
         self.sampler = Sampler(self.device)
         self.boot_phases["kv_cache_s"] = time.perf_counter() - t_phase  # sizing + allocation
         self.graph_runner = None
@@ -274,6 +289,12 @@ class LLMEngine:
         self._step_count = 0
         self.stats: list[StepStats] = []
         self.keep_stats = True
+        # Symmetric P/D loop & CUDA-graph transition counters (PR 3).
+        self.pd_transitions = 0
+        self.decode_graph_steps = 0
+        self.prefill_or_mixed_steps = 0
+        self._last_step_was_prefill: bool | None = None
+        self._active_pipelined_prefetch = False
         # Async scheduling state: the launched-but-unread step, and two pinned host
         # buffers its tokens land in (alternating, so a buffer is never overwritten before
         # the step that filled it has been resolved).
@@ -598,6 +619,7 @@ class LLMEngine:
                     continue
                 plan: StepPlan = msg[1]
                 input_ids, meta = self._materialize(plan)
+                self._execute_kv_transfers(plan.d2h_pairs, plan.h2d_pairs)
                 tpdist.broadcast_tensor(input_ids)
                 self._forward(input_ids, meta, plan.is_prefill)
 
@@ -664,6 +686,7 @@ class LLMEngine:
             rec = self._trace_current = self._trace_record(sched_out, t_sched, (t_built - t_sched) * 1e3)
 
         input_ids, meta = self._build_inputs(sched_out)
+        self._prepare_kv_transfers()
         t0 = time.perf_counter()
         if rec is not None:
             rec.host_build_ms = (t0 - t_built) * 1e3
@@ -754,16 +777,64 @@ class LLMEngine:
                 continue
             req.draft_tokens = propose_ngram(req.all_token_ids, self.spec_ngram, k)
 
+    def _prepare_kv_transfers(self) -> bool:
+        """Execute pending L1->L2 eviction spills and initiate L2->L1 async prefetch.
+
+        Returns True iff layer-pipelined H2D prefetch callbacks are active for this step.
+        """
+        d2h = getattr(self, "_staged_d2h", None) or self.block_manager.consume_pending_d2h()
+        h2d = getattr(self, "_staged_h2d", None) or self.block_manager.consume_pending_h2d()
+        self._staged_d2h = []
+        self._staged_h2d = []
+        return self._execute_kv_transfers(d2h, h2d)
+
+    def _execute_kv_transfers(
+        self, d2h: list[tuple[int, int]], h2d: list[tuple[int, int]]
+    ) -> bool:
+        self._active_pipelined_prefetch = False
+        if self.host_cache is None:
+            return False
+        l1_cache = getattr(self.backend, "cache", None)
+        assert l1_cache is not None
+        if d2h:
+            self.host_cache.spill_blocks(l1_cache, d2h, block_overwrite_guard=True)
+        if h2d:
+            self.host_cache.begin_prefetch(
+                l1_cache, h2d, pipelined=self.config.layer_pipelined_prefetch
+            )
+            self._active_pipelined_prefetch = bool(self.config.layer_pipelined_prefetch)
+            return self._active_pipelined_prefetch
+        return False
+
     def _forward(self, input_ids: torch.Tensor, meta: AttnMetadata,
-                 so: SchedulerOutput | bool) -> torch.Tensor:
+                 so: SchedulerOutput | bool, *,
+                 has_pipelined_prefetch: bool | None = None) -> torch.Tensor:
         is_prefill = so if isinstance(so, bool) else so.is_prefill
-        if self.graph_runner is not None and not is_prefill:
-            logits = self.graph_runner.run(input_ids, meta, clone_logits=False)
-        elif self.piecewise_runner is not None:
-            logits = self.piecewise_runner.run(input_ids, meta)
-        else:
-            hidden = self.model(input_ids, self.backend, meta)
-            logits = self.model.compute_logits(hidden, meta)
+        if self._last_step_was_prefill is not None and self._last_step_was_prefill != is_prefill:
+            self.pd_transitions += 1
+        self._last_step_was_prefill = is_prefill
+
+        active_pipe = (
+            self._active_pipelined_prefetch
+            if has_pipelined_prefetch is None
+            else has_pipelined_prefetch
+        )
+        self._active_pipelined_prefetch = False
+        l1_cache = getattr(self.backend, "cache", None) if active_pipe else None
+        try:
+            if self.graph_runner is not None and not is_prefill and not active_pipe:
+                self.decode_graph_steps += 1
+                logits = self.graph_runner.run(input_ids, meta, clone_logits=False)
+            elif self.piecewise_runner is not None:
+                self.prefill_or_mixed_steps += 1
+                logits = self.piecewise_runner.run(input_ids, meta)
+            else:
+                self.prefill_or_mixed_steps += 1
+                hidden = self.model(input_ids, self.backend, meta)
+                logits = self.model.compute_logits(hidden, meta)
+        finally:
+            if active_pipe and self.host_cache is not None and l1_cache is not None:
+                self.host_cache.end_prefetch(l1_cache)
         self._tp_step_open = False  # every collective of this step is enqueued
         return logits
 
@@ -815,6 +886,7 @@ class LLMEngine:
                 rec = self._trace_current = self._trace_record(sched_out, t_sched,
                                                                (t_built - t_sched) * 1e3)
             input_ids, meta = self._build_inputs(sched_out)
+            self._prepare_kv_transfers()
             t0 = time.perf_counter()
             if rec is not None:
                 rec.host_build_ms = (t0 - t_built) * 1e3
@@ -898,6 +970,7 @@ class LLMEngine:
                 req.pending_row = None
         return self._postprocess(so, sampled)
 
+    @torch.inference_mode()
     def step_logits(self, so: SchedulerOutput, all_positions: bool = False) -> torch.Tensor:
         """The scheduled step's logits without sampling or bookkeeping (the golden checks).
         `all_positions` projects every token's row, not only each sequence's last one. The
@@ -911,9 +984,16 @@ class LLMEngine:
             self._tp_step_open = True
             tpdist.broadcast_object(("step", plan))
         input_ids, meta = self._materialize(plan)
+        has_pipe = self._execute_kv_transfers(plan.d2h_pairs, plan.h2d_pairs)
         if self.tp.size > 1:
             tpdist.broadcast_tensor(input_ids)
-        logits = self.model.compute_logits(self.model(input_ids, self.backend, meta), meta)
+        l1_cache = getattr(self.backend, "cache", None) if has_pipe else None
+        try:
+            logits = self.model.compute_logits(self.model(input_ids, self.backend, meta), meta)
+        finally:
+            self._active_pipelined_prefetch = False
+            if has_pipe and self.host_cache is not None and l1_cache is not None:
+                self.host_cache.end_prefetch(l1_cache)
         self._tp_step_open = False
         return logits
 
@@ -928,6 +1008,8 @@ class LLMEngine:
             self._tp_step_open = True
             tpdist.broadcast_object(("step", plan))
         input_ids, meta = self._materialize(plan)
+        self._staged_d2h = plan.d2h_pairs
+        self._staged_h2d = plan.h2d_pairs
         if self.tp.size > 1:
             tpdist.broadcast_tensor(input_ids)
         return input_ids, meta
@@ -937,6 +1019,8 @@ class LLMEngine:
         bm = self.block_manager
         bs = self.config.block_size
         paged = self.config.attn_backend != "naive" or self.model_config.mla is not None
+        d2h_pairs = bm.consume_pending_d2h()
+        h2d_pairs = bm.consume_pending_h2d()
         if not so.is_prefill:
             b = len(reqs)
             bm_tables = bm._tables if paged else None
@@ -978,6 +1062,7 @@ class LLMEngine:
                 starts=positions, context_lens=context_lens, tokens=tokens, positions=positions,
                 slots=slots, cu=list(range(b + 1)), tables=tables, fill_rows=fill_rows,
                 fill_src=fill_src, logit_rows=[], pending_identity=all_pending_identity,
+                d2h_pairs=d2h_pairs, h2d_pairs=h2d_pairs,
             )
 
         seq_ids = [r.seq_id for r in reqs]
@@ -1036,7 +1121,8 @@ class LLMEngine:
         return StepPlan(is_prefill=so.is_prefill, paged=paged, seq_ids=seq_ids,
                         query_lens=list(so.query_lens), starts=starts, context_lens=context_lens,
                         tokens=tokens, positions=positions, slots=slots, cu=cu, tables=tables,
-                        fill_rows=fill_rows, fill_src=fill_src, logit_rows=logit_rows)
+                        fill_rows=fill_rows, fill_src=fill_src, logit_rows=logit_rows,
+                        d2h_pairs=d2h_pairs, h2d_pairs=h2d_pairs)
 
     @staticmethod
     def _get_pin_buf(bufs: list[torch.Tensor | None], slot: int, need: int,
@@ -1280,6 +1366,24 @@ class LLMEngine:
             return self._final_text.pop(request_id)
         return self.detok.text(request_id)
 
+    def pd_stats(self) -> dict[str, int | bool]:
+        """Telemetry for symmetric P/D transitions, CUDA graph reuse, and L2 KV transfers."""
+        gr = self.graph_runner
+        hc = self.host_cache
+        return {
+            "pd_transitions": self.pd_transitions,
+            "decode_graph_steps": self.decode_graph_steps,
+            "prefill_or_mixed_steps": self.prefill_or_mixed_steps,
+            "graph_captures": gr.capture_count if gr is not None else 0,
+            "graph_replays": gr.replay_count if gr is not None else 0,
+            "graph_eager_fallbacks": gr.eager_fallback_count if gr is not None else 0,
+            "graph_addresses_intact": gr.verify_addresses() if gr is not None else True,
+            "l2_h2d_blocks": hc.h2d_blocks_copied if hc is not None else 0,
+            "l2_d2h_blocks": hc.d2h_blocks_copied if hc is not None else 0,
+            "l2_h2d_bytes": hc.h2d_bytes_copied if hc is not None else 0,
+            "l2_d2h_bytes": hc.d2h_bytes_copied if hc is not None else 0,
+        }
+
     def reset(self) -> None:
         """Drop all requests and cache state (used between benchmark runs)."""
         self._pending = None
@@ -1289,5 +1393,11 @@ class LLMEngine:
         for rid in [r.request_id for r in list(self.scheduler.running) + list(self.scheduler.waiting)]:
             self.abort_request(rid)
         self.backend.reset()
+        if self.host_cache is not None:
+            self.host_cache.reset()
         self.block_manager.reset()
         self.stats.clear()
+        self.pd_transitions = 0
+        self.decode_graph_steps = 0
+        self.prefill_or_mixed_steps = 0
+        self._last_step_was_prefill = None

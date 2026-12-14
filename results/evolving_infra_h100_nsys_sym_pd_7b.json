@@ -1,0 +1,51 @@
+{
+ "16": {
+  "steps": 54,
+  "period_ms": 6.437723,
+  "busy_ms": 6.407947,
+  "in_step_idle_ms": 0.020128,
+  "between_idle_ms": 0.008288,
+  "busy_pct": 99.48299893253709,
+  "ops": 10.0,
+  "graphs": 1.0,
+  "host_ms": 6.434871,
+  "launch_api_ms": 0.1192505,
+  "sync_ms": 5.76111,
+  "h2d_kv_ms": 0.001984,
+  "d2h_kv_ms": 0.002272,
+  "h2d_exposed_stall_ms": 0.001984,
+  "h2d_overlap_pct": 0.0,
+  "h2d_kv_bytes": 516.0,
+  "d2h_kv_bytes": 128.0,
+  "copy_streams": 1
+ },
+ "18": {
+  "steps": 8,
+  "period_ms": 6.9458015,
+  "busy_ms": 6.914122,
+  "in_step_idle_ms": 0.0212155,
+  "between_idle_ms": 0.008528,
+  "busy_pct": 98.47288661822552,
+  "ops": 10.0,
+  "graphs": 1.0,
+  "host_ms": 6.9615585,
+  "launch_api_ms": 0.1386,
+  "sync_ms": 6.1993455,
+  "h2d_kv_ms": 0.002048,
+  "d2h_kv_ms": 0.002432,
+  "h2d_exposed_stall_ms": 0.002048,
+  "h2d_overlap_pct": 0.0,
+  "h2d_kv_bytes": 796.0,
+  "d2h_kv_bytes": 144.0,
+  "copy_streams": 1
+ },
+ "_graph_verification": {
+  "ok": true,
+  "decode_steps": 75,
+  "steps_with_graph_trace": 75,
+  "graph_trace_rows": 75,
+  "recapture_api_calls": [],
+  "post_burst_decode_resumptions": 4,
+  "post_burst_graphed_resumptions": 4
+ }
+}

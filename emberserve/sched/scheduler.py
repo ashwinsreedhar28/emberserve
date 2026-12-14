@@ -67,9 +67,14 @@ class Scheduler:
     def __init__(self, config: EngineConfig, block_manager: BlockManager) -> None:
         self.config = config
         self.block_manager = block_manager
-        if config.enable_prefix_caching:
-            # The engine builds a plain BlockManager; the scheduler owns the feature flag.
-            block_manager.enable_prefix_caching()
+        if (config.enable_prefix_caching or config.num_host_blocks > 0
+                or config.enable_dag_eviction):
+            # The engine builds a plain BlockManager; the scheduler owns the feature flags.
+            config.enable_prefix_caching = True
+            block_manager.enable_prefix_caching(
+                num_host_blocks=config.num_host_blocks,
+                enable_dag_eviction=config.enable_dag_eviction,
+            )
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []  # admission order, oldest first
         self._by_id: dict[str, Request] = {}  # unfinished requests only

@@ -1,0 +1,30 @@
+{
+  "kind": "bench_symmetric_pd",
+  "device": "cuda",
+  "dtype": "float16",
+  "attn_backend": "paged_flash",
+  "enable_cuda_graphs": true,
+  "piecewise_cuda_graphs": false,
+  "enable_chunked_prefill": true,
+  "async_scheduling": true,
+  "decode_seqs": 16,
+  "burst_seqs": 2,
+  "burst_prompt_len": 1024,
+  "num_bursts": 4,
+  "pre_burst_decode_p50_ms": 6.40399195253849,
+  "burst_step_p50_ms": 28.60614296514541,
+  "post_burst_decode_p50_ms": 6.4623181242495775,
+  "pd_stats": {
+    "pd_transitions": 9,
+    "decode_graph_steps": 77,
+    "prefill_or_mixed_steps": 11,
+    "graph_captures": 1,
+    "graph_replays": 77,
+    "graph_eager_fallbacks": 0,
+    "graph_addresses_intact": true,
+    "l2_h2d_blocks": 0,
+    "l2_d2h_blocks": 0,
+    "l2_h2d_bytes": 0,
+    "l2_d2h_bytes": 0
+  }
+}

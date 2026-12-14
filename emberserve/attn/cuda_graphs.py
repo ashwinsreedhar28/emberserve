@@ -35,6 +35,19 @@ from emberserve.devutil import index_tensor
 DEFAULT_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 
 
+class _EagerDecodeGraph:
+    """CPU test stand-in for `torch.cuda.CUDAGraph` exercising full static-buffer replay."""
+
+    def __init__(self, fn) -> None:
+        self._fn = fn
+
+    def replay(self) -> None:
+        self._fn()
+
+    def reset(self) -> None:
+        pass
+
+
 class CUDAGraphRunner:
     def __init__(self, model, backend, max_model_len: int, block_size: int, scratch_block: int,
                  buckets: tuple[int, ...] = DEFAULT_BUCKETS, max_batch: int | None = None,
@@ -58,6 +71,12 @@ class CUDAGraphRunner:
         self._pool = None
         self._captured = False
         self._dirty_rows = 0
+        self._dirty_cols = 0
+        self.capture_count = 0
+        self.replay_count = 0
+        self.eager_fallback_count = 0
+        self._captured_static_ptrs: tuple[int, ...] = ()
+        self._captured_cache_ptrs: tuple[int, ...] = ()
         self._alloc_static()
 
     # ---- static buffers ------------------------------------------------------------
@@ -113,9 +132,25 @@ class CUDAGraphRunner:
 
     # ---- capture --------------------------------------------------------------------
     @torch.inference_mode()
-    def capture(self, warmup_iters: int = 2) -> None:
+    def capture(self, warmup_iters: int = 2, *, allow_cpu_eager_capture: bool = False) -> None:
         """Warm up then capture one graph per bucket, largest first, sharing a mempool."""
-        assert self.device.type == "cuda", "CUDA graphs need a CUDA device"
+        if self.device.type != "cuda":
+            assert allow_cpu_eager_capture, "CUDA graphs need a CUDA device"
+            self._fill_padding(0)
+            for b in reversed(self.buckets):
+                def _replay_bucket(b: int = b) -> None:
+                    out = self._forward(b)
+                    self.logits[:b].copy_(out)
+
+                self.graphs[b] = _EagerDecodeGraph(_replay_bucket)  # type: ignore[assignment]
+            self.backend.reset()
+            self._dirty_rows = 0
+            self._dirty_cols = 0
+            self._captured = True
+            self.capture_count += 1
+            self._captured_static_ptrs = self._current_static_ptrs()
+            self._captured_cache_ptrs = self._current_cache_ptrs()
+            return
         self._fill_padding(0)
         self._pool = torch.cuda.graph_pool_handle()
         stream = torch.cuda.Stream(self.device)
@@ -139,7 +174,37 @@ class CUDAGraphRunner:
         # Capture ran real KV writes into scratch; wipe anything it may have touched.
         self.backend.reset()
         self._dirty_rows = 0
+        self._dirty_cols = 0
         self._captured = True
+        self.capture_count += 1
+        self._captured_static_ptrs = self._current_static_ptrs()
+        self._captured_cache_ptrs = self._current_cache_ptrs()
+
+    def _current_static_ptrs(self) -> tuple[int, ...]:
+        return (
+            self.input_ids.data_ptr(),
+            self._pos_slot.data_ptr(),
+            self.block_tables.data_ptr(),
+            self.context_lens.data_ptr(),
+            self.cu_seqlens_q.data_ptr(),
+            self.logits.data_ptr(),
+        )
+
+    def _current_cache_ptrs(self) -> tuple[int, ...]:
+        cache = self.backend.cache
+        tensors = getattr(cache, "k_cache", []) + getattr(cache, "v_cache", []) + getattr(
+            cache, "latent", []
+        )
+        return tuple(t.data_ptr() for t in tensors)
+
+    def verify_addresses(self) -> bool:
+        """True iff static input/output buffers and L1 KV cache slabs kept their captured pointers."""
+        if not self._captured:
+            return False
+        return (
+            self._current_static_ptrs() == self._captured_static_ptrs
+            and self._current_cache_ptrs() == self._captured_cache_ptrs
+        )
 
     def _diagnose(self, bucket: int, capture_err: Exception) -> str:
         """Capture errors are opaque ("previous error during capture"); re-run the same
@@ -196,6 +261,7 @@ class CUDAGraphRunner:
         batch = meta.num_seqs
         bucket = self.bucket_for(batch)
         if bucket is None:
+            self.eager_fallback_count += 1
             hidden = self.model(input_ids, self.backend, meta)
             return self.model.compute_logits(hidden, meta)
         assert meta.block_tables is not None and meta.slot_mapping is not None
@@ -211,6 +277,8 @@ class CUDAGraphRunner:
         bt = (meta.block_tables_nonneg if meta.block_tables_nonneg is not None
               else meta.block_tables.clamp_min(0))
         self.block_tables[:batch, :nb].copy_(bt)
+        if nb < self._dirty_cols:
+            self.block_tables[:batch, nb:self._dirty_cols].zero_()
         if meta.context_lens_t is not None:
             self.context_lens[:batch].copy_(meta.context_lens_t)
         else:
@@ -219,7 +287,9 @@ class CUDAGraphRunner:
         if batch < self._dirty_rows:
             self._fill_padding(batch, self._dirty_rows)
         self._dirty_rows = batch
+        self._dirty_cols = nb
         self.graphs[bucket].replay()
+        self.replay_count += 1
         out = self.logits[:batch]
         return out.clone() if clone_logits else out
 

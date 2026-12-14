@@ -1,0 +1,187 @@
+{
+  "kind": "bench_trace_eviction",
+  "split": "evaluation",
+  "block_size": 16,
+  "results": {
+    "nebius/SWE-agent-trajectories": {
+      "dataset": "nebius/SWE-agent-trajectories",
+      "num_events": 472,
+      "num_primary_trajectories": 20,
+      "compaction_events": 117,
+      "branch_wake_events": 20,
+      "policies": {
+        "l1_only_lru": {
+          "policy": "l1_only_lru",
+          "l1_blocks": 420,
+          "l2_blocks": 0,
+          "block_size": 16,
+          "enable_dag": false,
+          "eligible_tokens": 1255632,
+          "cached_tokens": 728304,
+          "l1_hit_tokens": 728304,
+          "l2_hit_tokens": 0,
+          "recomputed_prefill_tokens": 531493,
+          "hit_rate_pct": 58.002981765358,
+          "branch_wake_hit_rate_pct": 79.8474945533769,
+          "d2h_spill_blocks": 0,
+          "h2d_restore_blocks": 0,
+          "d2h_spill_mb_7b_fp16": 0.0,
+          "h2d_restore_mb_7b_fp16": 0.0,
+          "compaction_reclaimed_blocks": 0,
+          "est_pcie_gen5_serial_fp16_stall_ms": 0.0,
+          "est_pcie_gen5_pipelined_fp16_stall_ms": 0.0,
+          "est_pcie_gen5_pipelined_fp8_stall_ms": 0.0
+        },
+        "l1_l2_flat_lru": {
+          "policy": "l1_l2_flat_lru",
+          "l1_blocks": 420,
+          "l2_blocks": 768,
+          "block_size": 16,
+          "enable_dag": false,
+          "eligible_tokens": 1255632,
+          "cached_tokens": 795120,
+          "l1_hit_tokens": 728304,
+          "l2_hit_tokens": 66816,
+          "recomputed_prefill_tokens": 464677,
+          "hit_rate_pct": 63.32428609656333,
+          "branch_wake_hit_rate_pct": 95.57007988380538,
+          "d2h_spill_blocks": 31581,
+          "h2d_restore_blocks": 4176,
+          "d2h_spill_mb_7b_fp16": 28975.693824,
+          "h2d_restore_mb_7b_fp16": 3831.496704,
+          "compaction_reclaimed_blocks": 0,
+          "est_pcie_gen5_serial_fp16_stall_ms": 76.83157643636368,
+          "est_pcie_gen5_pipelined_fp16_stall_ms": 2.743984872727281,
+          "est_pcie_gen5_pipelined_fp8_stall_ms": 1.499992436363638
+        },
+        "l1_l2_dag": {
+          "policy": "l1_l2_dag",
+          "l1_blocks": 420,
+          "l2_blocks": 768,
+          "block_size": 16,
+          "enable_dag": true,
+          "eligible_tokens": 1255632,
+          "cached_tokens": 838688,
+          "l1_hit_tokens": 737024,
+          "l2_hit_tokens": 101664,
+          "recomputed_prefill_tokens": 421109,
+          "hit_rate_pct": 66.7940925366668,
+          "branch_wake_hit_rate_pct": 95.78794480755265,
+          "d2h_spill_blocks": 28262,
+          "h2d_restore_blocks": 6354,
+          "d2h_spill_mb_7b_fp16": 25930.498048,
+          "h2d_restore_mb_7b_fp16": 5829.820416,
+          "compaction_reclaimed_blocks": 713,
+          "est_pcie_gen5_serial_fp16_stall_ms": 115.51673483636351,
+          "est_pcie_gen5_pipelined_fp16_stall_ms": 4.125597672727284,
+          "est_pcie_gen5_pipelined_fp8_stall_ms": 2.232798836363639
+        }
+      },
+      "paired_dag_vs_flat_l2_hit_rate_delta_pct": {
+        "n_trajectories": 20,
+        "mean_delta_pct": 3.1738246446342218,
+        "median_delta_pct": 2.233166077313081,
+        "iqr_pct": [
+          0.8023340627279385,
+          3.856000000000004
+        ],
+        "bootstrap_95ci_pct": [
+          1.76264012600013,
+          4.578308690644414
+        ],
+        "trajectories_improved": 17,
+        "trajectories_regressed": 1
+      }
+    },
+    "nvidia/Open-SWE-Traces": {
+      "dataset": "nvidia/Open-SWE-Traces",
+      "num_events": 450,
+      "num_primary_trajectories": 20,
+      "compaction_events": 22,
+      "branch_wake_events": 20,
+      "policies": {
+        "l1_only_lru": {
+          "policy": "l1_only_lru",
+          "l1_blocks": 420,
+          "l2_blocks": 0,
+          "block_size": 16,
+          "enable_dag": false,
+          "eligible_tokens": 1730624,
+          "cached_tokens": 199808,
+          "l1_hit_tokens": 199808,
+          "l2_hit_tokens": 0,
+          "recomputed_prefill_tokens": 1535656,
+          "hit_rate_pct": 11.54543101216671,
+          "branch_wake_hit_rate_pct": 20.05640864932623,
+          "d2h_spill_blocks": 0,
+          "h2d_restore_blocks": 0,
+          "d2h_spill_mb_7b_fp16": 0.0,
+          "h2d_restore_mb_7b_fp16": 0.0,
+          "compaction_reclaimed_blocks": 0,
+          "est_pcie_gen5_serial_fp16_stall_ms": 0.0,
+          "est_pcie_gen5_pipelined_fp16_stall_ms": 0.0,
+          "est_pcie_gen5_pipelined_fp8_stall_ms": 0.0
+        },
+        "l1_l2_flat_lru": {
+          "policy": "l1_l2_flat_lru",
+          "l1_blocks": 420,
+          "l2_blocks": 768,
+          "block_size": 16,
+          "enable_dag": false,
+          "eligible_tokens": 1730624,
+          "cached_tokens": 206608,
+          "l1_hit_tokens": 199808,
+          "l2_hit_tokens": 6800,
+          "recomputed_prefill_tokens": 1528856,
+          "hit_rate_pct": 11.938352871565401,
+          "branch_wake_hit_rate_pct": 20.05640864932623,
+          "d2h_spill_blocks": 97186,
+          "h2d_restore_blocks": 425,
+          "d2h_spill_mb_7b_fp16": 89168.543744,
+          "h2d_restore_mb_7b_fp16": 389.9392,
+          "compaction_reclaimed_blocks": 0,
+          "est_pcie_gen5_serial_fp16_stall_ms": 7.985803636363636,
+          "est_pcie_gen5_pipelined_fp16_stall_ms": 0.28520727272727553,
+          "est_pcie_gen5_pipelined_fp8_stall_ms": 0.15860363636363767
+        },
+        "l1_l2_dag": {
+          "policy": "l1_l2_dag",
+          "l1_blocks": 420,
+          "l2_blocks": 768,
+          "block_size": 16,
+          "enable_dag": true,
+          "eligible_tokens": 1730624,
+          "cached_tokens": 215360,
+          "l1_hit_tokens": 199808,
+          "l2_hit_tokens": 15552,
+          "recomputed_prefill_tokens": 1520104,
+          "hit_rate_pct": 12.444066417662068,
+          "branch_wake_hit_rate_pct": 20.05640864932623,
+          "d2h_spill_blocks": 96639,
+          "h2d_restore_blocks": 972,
+          "d2h_spill_mb_7b_fp16": 88666.669056,
+          "h2d_restore_mb_7b_fp16": 891.813888,
+          "compaction_reclaimed_blocks": 0,
+          "est_pcie_gen5_serial_fp16_stall_ms": 17.558797963636362,
+          "est_pcie_gen5_pipelined_fp16_stall_ms": 0.6270999272727316,
+          "est_pcie_gen5_pipelined_fp8_stall_ms": 0.3375499636363659
+        }
+      },
+      "paired_dag_vs_flat_l2_hit_rate_delta_pct": {
+        "n_trajectories": 20,
+        "mean_delta_pct": 0.5882761515127037,
+        "median_delta_pct": 0.5702153650864454,
+        "iqr_pct": [
+          0.41470311027332896,
+          0.7203257124960851
+        ],
+        "bootstrap_95ci_pct": [
+          0.4046176352599171,
+          0.8620221028070848
+        ],
+        "trajectories_improved": 18,
+        "trajectories_regressed": 1
+      }
+    }
+  }
+}

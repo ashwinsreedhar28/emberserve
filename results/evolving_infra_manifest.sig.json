@@ -1,0 +1,73 @@
+{
+  "payload": {
+    "schema_version": "1.0",
+    "algorithm": "Ed25519+SHA-256",
+    "generated_at_utc": "2026-12-14T19:00:27.115564+00:00",
+    "zero_pickle_verified": true,
+    "files": [
+      {
+        "path": "REPRODUCIBILITY_LOCK.json",
+        "bytes": 8959,
+        "sha256": "a9ff70b43eb285b1335804939b375005c8c217439e291ed3fc6e18adaf81948a"
+      },
+      {
+        "path": "results/evolving_infra_h100_engine_l2_7b.json",
+        "bytes": 13995,
+        "sha256": "c5a08a08441b76dfd7abb9802b76ec901576b9ce852025d8daf8de78f1402dfa"
+      },
+      {
+        "path": "results/evolving_infra_h100_nsys_overlap_7b_ctx16k_fp16.json",
+        "bytes": 1843,
+        "sha256": "768d04ef2e0c93283fd1827c122a4ca877de6ad6ba5be5eefbf774ec218235d0"
+      },
+      {
+        "path": "results/evolving_infra_h100_nsys_overlap_7b_ctx16k_fp8.json",
+        "bytes": 1826,
+        "sha256": "f8b836896e45bf6d3a480c53675faba42e45e28ac7d096bb9ef2bded70d4efd5"
+      },
+      {
+        "path": "results/evolving_infra_h100_nsys_sym_pd_7b.json",
+        "bytes": 1152,
+        "sha256": "efcb2dd47e041bbf59a6ff80aaeae16bb644cdd30d7c915d874795b822d6563a"
+      },
+      {
+        "path": "results/evolving_infra_h100_pcie_micro_7b_matrix.json",
+        "bytes": 7160,
+        "sha256": "26c798ae8a592982d5bdcf1acf1c68b9dbf922e5c5d686d88c987d0296896b9c"
+      },
+      {
+        "path": "results/evolving_infra_h100_sym_pd_7b.json",
+        "bytes": 782,
+        "sha256": "1bf9f0bed230e84b00bc0b10f8b272ad510073c48943e3fea1f52fdcf67ed6d5"
+      },
+      {
+        "path": "results/evolving_infra_smoke_nsys_overlap_05b.json",
+        "bytes": 1366,
+        "sha256": "bc91fabd325d4453decc4860ce88c1e0991216e11a966368128103d98753db3d"
+      },
+      {
+        "path": "results/evolving_infra_smoke_nsys_sym_pd_05b.json",
+        "bytes": 1141,
+        "sha256": "c7f87509258f42645eacb395e682893c6719c72956b87e41738e9fbb9bb64799"
+      },
+      {
+        "path": "results/evolving_infra_smoke_pcie_05b.json",
+        "bytes": 3734,
+        "sha256": "3c955c8d237be233bac7ece34315e4a2e886b0b061f5b78cb0f10112fde60859"
+      },
+      {
+        "path": "results/evolving_infra_smoke_sym_pd_05b.json",
+        "bytes": 783,
+        "sha256": "c29f110e57b85ac7f11728f004564c1a0c29ef06dcbd3542dbac43aa7ae88979"
+      },
+      {
+        "path": "results/evolving_infra_trace_eviction_cpu.json",
+        "bytes": 6734,
+        "sha256": "32cb91575ce9e12c677508f5837e8e32f941b1d7741ad915ec4e073b971051a1"
+      }
+    ]
+  },
+  "canonical_payload_sha256": "803cf7102a83ef7a202f7c7b9830f4a60a1836c92de8fc7199830e96c82f5cf4",
+  "public_key_ed25519_b64": "+Yyx8p+rpX1vOMV6LAPSGEH4ohRgy9o/rTGNLsiPhCY=",
+  "signature_ed25519_b64": "Onj7TM1xjhYsFtMSBDf5QzIa8CFZCByfTaLIvlcfjpzwl8ajPb969sZfZJzcyccGxkegFyZWQ3Y/xbMK0f5mAQ=="
+}
