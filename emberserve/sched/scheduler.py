@@ -157,6 +157,12 @@ class Scheduler:
             return self._schedule_decode()
         return SchedulerOutput([], False, [])
 
+    def _steer_hash_args(self, req: Request) -> tuple[int | None, int]:
+        st = req.steering
+        if st is None or not st.layers:
+            return None, 0
+        return st.steer_start_pos // self.block_manager.block_size, st.block_salt
+
     def _schedule_prefill(self) -> SchedulerOutput:
         cfg = self.config
         bm = self.block_manager
@@ -166,9 +172,14 @@ class Scheduler:
         now = time.perf_counter()
         while self.waiting:
             req = self.waiting[0]
+            sb, ss = self._steer_hash_args(req)
             # A preempted request has num_computed_tokens == 0, so it re-prefills its
             # whole prompt+output history (minus whatever prefix the cache still holds).
-            match = bm.match_prefix(req.all_token_ids) if cfg.enable_prefix_caching else None
+            match = (
+                bm.match_prefix(req.all_token_ids, steer_start_block=sb, steer_salt=ss)
+                if cfg.enable_prefix_caching
+                else None
+            )
             num_cached = match.num_cached_tokens if match is not None else 0
             query_len = req.num_tokens - num_cached
             # Admitted requests are already in `running`, so it alone counts the seqs.
@@ -184,14 +195,17 @@ class Scheduler:
             if match is None:
                 if not bm.can_allocate(req.num_tokens):
                     break
-            elif not bm.can_allocate_with_prefix(req.all_token_ids, match):
+            elif not bm.can_allocate_with_prefix(
+                req.all_token_ids, match, steer_start_block=sb, steer_salt=ss
+            ):
                 break
             self.waiting.popleft()
             if match is None:
                 bm.allocate(req.seq_id, req.num_tokens)
             else:
                 _, req.num_computed_tokens = bm.allocate_with_prefix(
-                    req.seq_id, req.all_token_ids, match)
+                    req.seq_id, req.all_token_ids, match, steer_start_block=sb, steer_salt=ss
+                )
             req.state = RequestState.RUNNING
             if req.first_scheduled_time is None:
                 req.first_scheduled_time = now
@@ -328,18 +342,26 @@ class Scheduler:
             req = self.waiting[0]
             if len(self.running) >= cfg.max_num_seqs:
                 break
-            match = bm.match_prefix(req.all_token_ids) if cfg.enable_prefix_caching else None
+            sb, ss = self._steer_hash_args(req)
+            match = (
+                bm.match_prefix(req.all_token_ids, steer_start_block=sb, steer_salt=ss)
+                if cfg.enable_prefix_caching
+                else None
+            )
             if match is None:
                 if not bm.can_allocate(req.num_tokens):
                     break
-            elif not bm.can_allocate_with_prefix(req.all_token_ids, match):
+            elif not bm.can_allocate_with_prefix(
+                req.all_token_ids, match, steer_start_block=sb, steer_salt=ss
+            ):
                 break
             self.waiting.popleft()
             if match is None:
                 bm.allocate(req.seq_id, req.num_tokens)
             else:
                 _, req.num_computed_tokens = bm.allocate_with_prefix(
-                    req.seq_id, req.all_token_ids, match)
+                    req.seq_id, req.all_token_ids, match, steer_start_block=sb, steer_salt=ss
+                )
             req.state = RequestState.RUNNING
             if req.first_scheduled_time is None:
                 req.first_scheduled_time = now
@@ -363,7 +385,13 @@ class Scheduler:
         """Publish hashes for the full blocks whose K/V `req` has already written."""
         bm = self.block_manager
         if self.config.enable_prefix_caching and bm.has_sequence(req.seq_id):
-            bm.register_full_blocks(req.seq_id, req.all_token_ids[:req.num_computed_tokens])
+            sb, ss = self._steer_hash_args(req)
+            bm.register_full_blocks(
+                req.seq_id,
+                req.all_token_ids[:req.num_computed_tokens],
+                steer_start_block=sb,
+                steer_salt=ss,
+            )
 
     def _preempt_youngest(self) -> Request:
         victim = self.running.pop()

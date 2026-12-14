@@ -58,6 +58,8 @@ class AttnMetadata:
     logit_indices: torch.Tensor | None = None
     # Contiguous [2, batch] int64 view of (positions, slot_mapping) for single-op graph copy.
     pos_slot_2d: torch.Tensor | None = None
+    # Per-step subspace/additive steering plan when any scheduled request carries steering.
+    steering_plan: object | None = None
 
     @property
     def num_seqs(self) -> int:

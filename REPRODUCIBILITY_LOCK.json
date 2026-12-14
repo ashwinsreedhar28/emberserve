@@ -30,6 +30,13 @@
       "gated": false,
       "anonymous_http_status": 200,
       "role": "primary_pcie_gen5_kv_tiering_benchmark"
+    },
+    "moonshotai/Moonlight-16B-A3B-Instruct": {
+      "hf_repo": "moonshotai/Moonlight-16B-A3B-Instruct",
+      "commit_sha": "4e735b07a89f73647dfab71ab91b840f362ede5b",
+      "gated": false,
+      "anonymous_http_status": 200,
+      "role": "mla_moe_pcie_gen5_kv_tiering_and_forkable_steering"
     }
   },
   "datasets": {

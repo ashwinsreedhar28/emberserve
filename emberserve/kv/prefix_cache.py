@@ -326,11 +326,15 @@ class PrefixCache:
 
     # ---- hashing -------------------------------------------------------------
     @staticmethod
-    def block_hash(prev_hash: int | None, token_ids: tuple[int, ...]) -> int:
-        """Chain hash of one full block: 64-bit blake2b over (prev_hash, token_ids)."""
+    def block_hash(
+        prev_hash: int | None, token_ids: tuple[int, ...], salt: int = 0
+    ) -> int:
+        """Chain hash of one full block: 64-bit blake2b over (prev_hash, token_ids[, salt])."""
         h = hashlib.blake2b(digest_size=8)
         h.update(struct.pack("<?Q", prev_hash is not None, prev_hash or 0))
         h.update(struct.pack(f"<{len(token_ids)}q", *token_ids))
+        if salt:
+            h.update(struct.pack("<Q", salt & MASK64))
         return int.from_bytes(h.digest(), "little")
 
     # ---- L1 hash <-> block ---------------------------------------------------

@@ -25,13 +25,13 @@ class Tokenizer:
             from transformers import AutoTokenizer  # type: ignore
         except ImportError as e:  # pragma: no cover
             raise ImportError("pip install 'emberserve[hf]' to load a tokenizer") from e
+        has_custom_code = any(Path(model_dir).glob("tokenization_*.py"))
         try:
-            self._tok = AutoTokenizer.from_pretrained(str(model_dir))
+            self._tok = AutoTokenizer.from_pretrained(
+                str(model_dir), trust_remote_code=has_custom_code
+            )
         except Exception:  # noqa: BLE001
-            # A snapshot that ships its own tokenizer code (Moonlight's tiktoken-based
-            # `tokenization_moonshot.py`): the code is already on disk, downloaded with the
-            # weights, so run it rather than refuse text prompts.
-            if not any(Path(model_dir).glob("tokenization_*.py")):
+            if not has_custom_code:
                 raise
             self._tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
         self.eos_token_id: int = self._tok.eos_token_id

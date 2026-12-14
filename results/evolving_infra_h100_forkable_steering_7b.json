@@ -1,0 +1,154 @@
+{
+  "kind": "bench_forkable_steering",
+  "model": "Qwen2.5-7B-Instruct",
+  "is_mla": false,
+  "is_moe": false,
+  "device": "cuda",
+  "dtype": "float16",
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "attn_backend": "paged_flash",
+  "block_size": 256,
+  "iters": 5,
+  "prefix_tokens": 8192,
+  "suffix_tokens": 64,
+  "gen_tokens": 32,
+  "num_branches_total": 4,
+  "num_steered_branches": 3,
+  "steered_mid_layers": [
+    7,
+    8,
+    9,
+    10,
+    11,
+    12
+  ],
+  "prompt_source": "nebius/SWE-agent-trajectories:ahawker__ulid-59,ahawker__ulid-59,ahawker__ulid-59",
+  "causal_safety_audit": {
+    "unsteered_max_abs_logit_diff_vs_isolated": 0.01953125,
+    "unsteered_vs_steered_same_tokens_logit_diff": 1.2109375,
+    "unsteered_exact_greedy_trajectory_match": true,
+    "steered_exact_greedy_trajectory_matches": [
+      true,
+      true,
+      true
+    ]
+  },
+  "kv_memory_footprint": {
+    "prefix_blocks_single_copy": 32,
+    "prefix_blocks_unshared_4x": 128,
+    "prefix_kv_block_reduction_pct": 75.0,
+    "peak_l1_blocks_unshared": 132,
+    "peak_l1_blocks_forkable_shared": 36,
+    "peak_l1_bytes_unshared_mib": 1848.0,
+    "peak_l1_bytes_forkable_shared_mib": 504.0,
+    "l2_h2d_blocks_restored_for_4_branches": 32.0
+  },
+  "arms": {
+    "unshared_independent_4branch": {
+      "p50_ms": 1142.0631390064955,
+      "mean_ms": 1143.8231648877263,
+      "iqr_ms": [
+        1140.2663090266287,
+        1148.8135792315006
+      ]
+    },
+    "forkable_l1_shared_4branch": {
+      "p50_ms": 479.7700699418783,
+      "mean_ms": 479.0355533361435,
+      "iqr_ms": [
+        476.3199449516833,
+        481.63708206266165
+      ]
+    },
+    "forkable_l2_fp8_wake_4branch": {
+      "p50_ms": 493.64642705768347,
+      "mean_ms": 493.9812666736543,
+      "iqr_ms": [
+        486.35224625468254,
+        499.09723782911897
+      ]
+    }
+  },
+  "speedup_l1_shared_vs_unshared": 2.3804384861791203,
+  "speedup_l2_fp8_wake_vs_unshared": 2.313524572260387,
+  "svreg_diagnostics": {
+    "dsc_orth_rank1_summary": {
+      "worst_min_quantile_slice_var_ratio": 0.7885345513164568,
+      "worst_min_quantile_layer": 7,
+      "mean_min_quantile_slice_var_ratio": 0.9330604636446194,
+      "worst_min_slice_var_ratio": 0.5041924985578353,
+      "worst_min_quantile_marginal_var_ratio": 0.9753063821682387,
+      "worst_scale_normalized_min_quantile_var_ratio": 0.8064398300702562,
+      "max_svreg_std_floor_hinge": 0.023164408454437194,
+      "max_collapsed_slice_fraction": 0.0,
+      "max_abs_rms_drift": 0.012112884916316458,
+      "max_abs_rms_rel_drift": 0.018081371490024898,
+      "max_rms_drift_layer": 7,
+      "min_rms_ratio": 0.9819186285099751,
+      "max_rms_ratio": 0.999726507179669,
+      "worst_off_target_min_quantile_slice_var_ratio": 0.9998946451115974,
+      "n_collapsed_layers": 0,
+      "n_rms_drift_layers": 0,
+      "collapsed_layers": [],
+      "rms_drift_layers": [],
+      "off_target_collapse_detected": false,
+      "rms_drift_exceeded": false,
+      "passed": true
+    },
+    "dsc_orth_rank4_summary": {
+      "worst_min_quantile_slice_var_ratio": 0.5544553224369051,
+      "worst_min_quantile_layer": 7,
+      "mean_min_quantile_slice_var_ratio": 0.855618539444433,
+      "worst_min_slice_var_ratio": 0.4705966669018531,
+      "worst_min_quantile_marginal_var_ratio": 0.9088979081496843,
+      "worst_scale_normalized_min_quantile_var_ratio": 0.6706804725884123,
+      "max_svreg_std_floor_hinge": 0.08529401968102635,
+      "max_collapsed_slice_fraction": 0.01953125,
+      "max_abs_rms_drift": 0.07466099591918285,
+      "max_abs_rms_rel_drift": 0.1058925810781388,
+      "max_rms_drift_layer": 7,
+      "min_rms_ratio": 0.8941074189218612,
+      "max_rms_ratio": 0.996510988547787,
+      "worst_off_target_min_quantile_slice_var_ratio": 0.9999006444795651,
+      "n_collapsed_layers": 0,
+      "n_rms_drift_layers": 1,
+      "collapsed_layers": [],
+      "rms_drift_layers": [
+        7
+      ],
+      "off_target_collapse_detected": false,
+      "rms_drift_exceeded": true,
+      "passed": false
+    },
+    "rms_preserved_collapse_control_summary": {
+      "worst_min_quantile_slice_var_ratio": 0.052649045899144535,
+      "worst_min_quantile_layer": 7,
+      "mean_min_quantile_slice_var_ratio": 0.08226854545217166,
+      "worst_min_slice_var_ratio": 0.0022189981768727255,
+      "worst_min_quantile_marginal_var_ratio": 0.061330086760544376,
+      "worst_scale_normalized_min_quantile_var_ratio": 0.034459597578589074,
+      "max_svreg_std_floor_hinge": 0.18587813353618515,
+      "max_collapsed_slice_fraction": 0.29296875,
+      "max_abs_rms_drift": 1.1102230246251565e-16,
+      "max_abs_rms_rel_drift": 1.5822948527665614e-16,
+      "max_rms_drift_layer": 8,
+      "min_rms_ratio": 1.0,
+      "max_rms_ratio": 1.0000000000000002,
+      "worst_off_target_min_quantile_slice_var_ratio": 0.06517313112569409,
+      "n_collapsed_layers": 6,
+      "n_rms_drift_layers": 0,
+      "collapsed_layers": [
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "rms_drift_layers": [],
+      "off_target_collapse_detected": true,
+      "rms_drift_exceeded": false,
+      "passed": false
+    }
+  }
+}

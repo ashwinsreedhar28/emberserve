@@ -181,8 +181,11 @@ class Qwen2Model(nn.Module):
                 meta: AttnMetadata) -> torch.Tensor:
         hidden = self.embed_tokens(input_ids)
         residual = None
-        for layer in self.layers:
+        steering = meta.steering_plan
+        for layer_idx, layer in enumerate(self.layers):
             hidden, residual = layer(hidden, residual, backend, meta)
+            if steering is not None:
+                hidden, residual = steering.apply_after_layer(layer_idx, hidden, residual)
         normed, _ = self.norm.forward_with_residual(hidden, residual)
         return normed
 

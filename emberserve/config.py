@@ -280,8 +280,12 @@ class EngineConfig:
     # Storage dtype for L2 Host-DRAM KV blocks: "auto" (same as model dtype), "fp16",
     # "bf16", "fp32", or "fp8" (channel-centered float8_e4m3fn + 16-bit mean/scales).
     host_kv_dtype: str = "auto"
-    # Overlap layer `l + 1` H2D KV restore on `kv_prefetch_stream` with layer `l` compute.
-    layer_pipelined_prefetch: bool = True
+    # Overlap layer `l + 1` H2D KV restore on `kv_prefetch_stream` with layer `l` compute:
+    # True = always per-layer event-pipelined, False = single-event bulk upfront H2D,
+    # "auto" = adaptive crossover (pipelined on compute-rich steps >=256 tokens or >=800 MiB
+    # non-FP8 transfers; single-event bulk upfront on small-query steps to avoid per-layer
+    # stream-wait and HBM dequant contention).
+    layer_pipelined_prefetch: bool | str = "auto"
     # Stateless rolling chunk-hash DAG lineage inference for mid-turn compaction reclamation
     # and sleeping sub-agent/tool branch protection in L1/L2 eviction.
     enable_dag_eviction: bool = False

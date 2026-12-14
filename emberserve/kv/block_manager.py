@@ -325,18 +325,55 @@ class BlockManager:
     def _block_tokens(self, token_ids: list[int], i: int) -> tuple[int, ...]:
         return tuple(token_ids[i * self.block_size:(i + 1) * self.block_size])
 
-    def full_chain_hashes(self, token_ids: list[int]) -> list[int]:
+    @staticmethod
+    def _salt_at(
+        block_idx: int, steer_start_block: int | None, steer_salt: int
+    ) -> int:
+        if steer_salt and steer_start_block is not None and block_idx >= steer_start_block:
+            return steer_salt
+        return 0
+
+    def _lineage_tokens(
+        self,
+        token_ids: list[int],
+        steer_start_block: int | None,
+        steer_salt: int,
+    ) -> list[int]:
+        """Mix `steer_salt` into post-fork token anchors so differently-steered branches
+        over identical raw token suffixes register as DAG `branch_fork` rather than compaction."""
+        if not steer_salt or steer_start_block is None:
+            return token_ids
+        fork_tok = steer_start_block * self.block_size
+        if fork_tok >= len(token_ids):
+            return token_ids
+        tag = int(steer_salt & 0x3FFFFFFFFFFFFFFF)
+        return token_ids[:fork_tok] + [int(t) ^ tag for t in token_ids[fork_tok:]]
+
+    def full_chain_hashes(
+        self,
+        token_ids: list[int],
+        *,
+        steer_start_block: int | None = None,
+        steer_salt: int = 0,
+    ) -> list[int]:
         prefix = self._prefix
         assert prefix is not None, "prefix caching is disabled"
         n_full = len(token_ids) // self.block_size
         out: list[int] = []
         prev: int | None = None
         for i in range(n_full):
-            prev = prefix.block_hash(prev, self._block_tokens(token_ids, i))
+            salt = self._salt_at(i, steer_start_block, steer_salt)
+            prev = prefix.block_hash(prev, self._block_tokens(token_ids, i), salt=salt)
             out.append(prev)
         return out
 
-    def match_prefix(self, token_ids: list[int]) -> PrefixMatch:
+    def match_prefix(
+        self,
+        token_ids: list[int],
+        *,
+        steer_start_block: int | None = None,
+        steer_salt: int = 0,
+    ) -> PrefixMatch:
         """Dry run: walk L1 and L2 caches over full blocks of `token_ids` until first miss.
 
         Leaves at least one token to compute so the model produces logits for the last token.
@@ -351,7 +388,8 @@ class BlockManager:
         prev: int | None = None
         evictable = 0
         for i in range(max_hits):
-            h = prefix.block_hash(prev, self._block_tokens(token_ids, i))
+            salt = self._salt_at(i, steer_start_block, steer_salt)
+            h = prefix.block_hash(prev, self._block_tokens(token_ids, i), salt=salt)
             b_l1 = prefix.lookup(h)
             if b_l1 is not None:
                 l1_hits.append((h, b_l1))
@@ -378,9 +416,20 @@ class BlockManager:
         )
 
     def can_allocate_with_prefix(
-        self, token_ids: list[int], match: PrefixMatch | None = None
+        self,
+        token_ids: list[int],
+        match: PrefixMatch | None = None,
+        *,
+        steer_start_block: int | None = None,
+        steer_salt: int = 0,
     ) -> bool:
-        m = match if match is not None else self.match_prefix(token_ids)
+        m = (
+            match
+            if match is not None
+            else self.match_prefix(
+                token_ids, steer_start_block=steer_start_block, steer_salt=steer_salt
+            )
+        )
         return m.num_new_blocks <= self.num_free_blocks - m.num_evictable_hits
 
     def _match_is_fresh(self, m: PrefixMatch) -> bool:
@@ -396,7 +445,13 @@ class BlockManager:
         return all(prefix.lookup(h) == b for h, b in m.hits)
 
     def allocate_with_prefix(
-        self, seq_id: int, token_ids: list[int], match: PrefixMatch | None = None
+        self,
+        seq_id: int,
+        token_ids: list[int],
+        match: PrefixMatch | None = None,
+        *,
+        steer_start_block: int | None = None,
+        steer_salt: int = 0,
     ) -> tuple[list[int], int]:
         """Allocate an L1 table for a new sequence, sharing L1 hits, promoting L2 hits via
         `_pending_h2d`, and updating stateless DAG compaction/branch priorities when enabled."""
@@ -407,15 +462,26 @@ class BlockManager:
         # If DAG eviction is enabled, observe the incoming turn's lineage first so any
         # superseded pre-compaction blocks become DEAD_COMPACTED before `_pop_free` runs.
         if prefix.dag is not None:
-            chain_hashes = self.full_chain_hashes(token_ids)
-            self.last_lineage = prefix.apply_lineage(token_ids, chain_hashes, self.block_size)
+            chain_hashes = self.full_chain_hashes(
+                token_ids, steer_start_block=steer_start_block, steer_salt=steer_salt
+            )
+            lin_tokens = self._lineage_tokens(token_ids, steer_start_block, steer_salt)
+            self.last_lineage = prefix.apply_lineage(lin_tokens, chain_hashes, self.block_size)
             self._dag_observed_blocks[seq_id] = len(chain_hashes)
             if match is not None and not self._match_is_fresh(match):
                 match = None
 
-        m = match if match is not None else self.match_prefix(token_ids)
+        m = (
+            match
+            if match is not None
+            else self.match_prefix(
+                token_ids, steer_start_block=steer_start_block, steer_salt=steer_salt
+            )
+        )
         assert self._match_is_fresh(m), "stale PrefixMatch"
-        if not self.can_allocate_with_prefix(token_ids, m):
+        if not self.can_allocate_with_prefix(
+            token_ids, m, steer_start_block=steer_start_block, steer_salt=steer_salt
+        ):
             raise OutOfBlocksError(
                 f"need {m.num_new_blocks} blocks, have "
                 f"{self.num_free_blocks - m.num_evictable_hits}"
@@ -462,7 +528,14 @@ class BlockManager:
     def num_registered_blocks(self, seq_id: int) -> int:
         return self._registered[seq_id][0]
 
-    def register_full_blocks(self, seq_id: int, token_ids: list[int]) -> int:
+    def register_full_blocks(
+        self,
+        seq_id: int,
+        token_ids: list[int],
+        *,
+        steer_start_block: int | None = None,
+        steer_salt: int = 0,
+    ) -> int:
         prefix = self._prefix
         assert prefix is not None, "prefix caching is disabled"
         assert len(token_ids) <= self._num_tokens[seq_id], "tokens beyond the reserved slots"
@@ -473,17 +546,27 @@ class BlockManager:
         need_dag_extend = prefix.dag is not None and n_full > n_obs
         chain: list[int] = []
         if need_dag_extend:
-            chain = self.full_chain_hashes(token_ids[: n_full * self.block_size])
+            chain = self.full_chain_hashes(
+                token_ids[: n_full * self.block_size],
+                steer_start_block=steer_start_block,
+                steer_salt=steer_salt,
+            )
         for i in range(n_reg, n_full):
-            h = chain[i] if chain else prefix.block_hash(prev, self._block_tokens(token_ids, i))
+            salt = self._salt_at(i, steer_start_block, steer_salt)
+            h = (
+                chain[i]
+                if chain
+                else prefix.block_hash(prev, self._block_tokens(token_ids, i), salt=salt)
+            )
             assert prefix.hash_of(table[i]) is None, "fresh block already hashed"
             prefix.insert(h, table[i])
             prev = h
         self._registered[seq_id] = (max(n_full, n_reg), prev)
         if need_dag_extend:
             # Extend trajectory leaf in the DAG when decode generated new full blocks.
-            prefix.apply_lineage(
-                token_ids[: n_full * self.block_size], chain, self.block_size
+            lin_tokens = self._lineage_tokens(
+                token_ids[: n_full * self.block_size], steer_start_block, steer_salt
             )
+            prefix.apply_lineage(lin_tokens, chain, self.block_size)
             self._dag_observed_blocks[seq_id] = n_full
         return max(n_full - n_reg, 0)

@@ -239,11 +239,14 @@ class HostKVCache:
         # Per-step prefetch tracking & telemetry.
         self._awaited: list[bool] = [False] * self.num_layers
         self.last_pipelined_layers: list[int] = []
+        self.last_prefetch_was_pipelined = False
         self.h2d_blocks_copied = 0
         self.d2h_blocks_copied = 0
         self.h2d_bytes_copied = 0
         self.d2h_bytes_copied = 0
         self.prefetch_steps = 0
+        self.pipelined_prefetch_steps = 0
+        self.bulk_prefetch_steps = 0
         self.spill_steps = 0
 
     def memory_bytes(self) -> int:
@@ -724,16 +727,65 @@ class HostKVCache:
             self.d2h_bytes_copied += n_blocks * self.bytes_per_block_all_layers()
             self.spill_steps += 1
 
+    def should_pipeline_prefetch(
+        self,
+        n_blocks: int,
+        step_tokens: int,
+        *,
+        min_compute_tokens: int = 256,
+        min_h2d_bytes: int = 128 * 1024 * 1024,
+    ) -> bool:
+        """Decide whether per-layer event-pipelined H2D beats single-event bulk upfront H2D.
+
+        Per-layer stream-event pipelining pays `num_layers` cross-stream event waits (~0.8 ms
+        across 27-28 layers). When `step_tokens >= min_compute_tokens` (compute-bound GEMM +
+        attention regime) or the total H2D payload is `>= min_h2d_bytes` (>=128 MiB, >=2.3 ms
+        of PCIe Gen5 x16 DMA), overlapping layer `l + 1` H2D with layer `l` compute hides more
+        transfer latency than the per-layer barrier costs. Below both thresholds (compact L2
+        wakes such as <=4K MLA latents or <=2K GQA blocks with small query lengths), single-event
+        bulk upfront H2D avoids per-layer event synchronization overhead.
+        """
+        if n_blocks <= 0 or self.num_layers <= 1:
+            return False
+        if step_tokens >= min_compute_tokens:
+            return True
+        h2d_bytes = n_blocks * self.bytes_per_block_all_layers()
+        return h2d_bytes >= min_h2d_bytes
+
+    def resolve_pipelined(
+        self,
+        pipelined: bool | str,
+        *,
+        n_blocks: int,
+        step_tokens: int = 0,
+    ) -> bool:
+        """Resolve `True | False | 'auto'` into a concrete per-step pipelining decision."""
+        if isinstance(pipelined, str):
+            key = pipelined.strip().lower()
+            if key == "auto":
+                return self.should_pipeline_prefetch(n_blocks, step_tokens)
+            if key in ("true", "1", "yes", "on", "pipelined"):
+                return True
+            if key in ("false", "0", "no", "off", "bulk", "serialized"):
+                return False
+            raise ValueError(f"unsupported layer_pipelined_prefetch={pipelined!r}")
+        return bool(pipelined)
+
     def begin_prefetch(
         self,
         l1_cache: L1Cache,
         pairs: list[tuple[int, int]],
         *,
-        pipelined: bool = True,
-    ) -> None:
-        """Restore `[(l2_src, l1_dst), ...]` into L1, either layer-pipelined or upfront."""
+        pipelined: bool | str = True,
+        step_tokens: int = 0,
+    ) -> bool:
+        """Restore `[(l2_src, l1_dst), ...]` into L1, either layer-pipelined or bulk upfront.
+
+        Returns True iff per-layer wait callbacks were installed on `l1_cache`.
+        """
         if not pairs:
-            return
+            self.last_prefetch_was_pipelined = False
+            return False
         self._awaited = [False] * self.num_layers
         self.last_pipelined_layers = []
 
@@ -746,18 +798,30 @@ class HostKVCache:
             with torch.cuda.stream(self.kv_prefetch_stream):
                 plan = self._build_h2d_plan(pairs)
                 if plan is None:
-                    return
+                    self.last_prefetch_was_pipelined = False
+                    return False
+                use_pipelined = self.resolve_pipelined(
+                    pipelined, n_blocks=plan.n_blocks, step_tokens=step_tokens
+                )
+                self.last_prefetch_was_pipelined = use_pipelined
                 self.h2d_blocks_copied += plan.n_blocks
                 self.h2d_bytes_copied += plan.n_blocks * self.bytes_per_block_all_layers()
                 self.prefetch_steps += 1
-                for layer_idx in range(self.num_layers):
-                    self._copy_layer_h2d(l1_cache, layer_idx, plan)
-                    self._h2d_events[layer_idx].record(self.kv_prefetch_stream)
+                if use_pipelined:
+                    self.pipelined_prefetch_steps += 1
+                    for layer_idx in range(self.num_layers):
+                        self._copy_layer_h2d(l1_cache, layer_idx, plan)
+                        self._h2d_events[layer_idx].record(self.kv_prefetch_stream)
+                else:
+                    self.bulk_prefetch_steps += 1
+                    for layer_idx in range(self.num_layers):
+                        self._copy_layer_h2d(l1_cache, layer_idx, plan)
+                    self._h2d_events[self.num_layers - 1].record(self.kv_prefetch_stream)
 
-            if not pipelined:
+            if not use_pipelined:
                 compute_stream.wait_event(self._h2d_events[self.num_layers - 1])
                 l1_cache.set_prefetch_wait(None)
-                return
+                return False
 
             def _wait_cuda(layer_idx: int) -> None:
                 if not self._awaited[layer_idx]:
@@ -768,20 +832,28 @@ class HostKVCache:
                     )
 
             l1_cache.set_prefetch_wait(_wait_cuda)
-            return
+            return True
 
         plan = self._build_h2d_plan(pairs)
         if plan is None:
-            return
+            self.last_prefetch_was_pipelined = False
+            return False
+        use_pipelined = self.resolve_pipelined(
+            pipelined, n_blocks=plan.n_blocks, step_tokens=step_tokens
+        )
+        self.last_prefetch_was_pipelined = use_pipelined
         self.h2d_blocks_copied += plan.n_blocks
         self.h2d_bytes_copied += plan.n_blocks * self.bytes_per_block_all_layers()
         self.prefetch_steps += 1
 
-        if not pipelined:
+        if not use_pipelined:
+            self.bulk_prefetch_steps += 1
             for layer_idx in range(self.num_layers):
                 self._copy_layer_h2d(l1_cache, layer_idx, plan)
             l1_cache.set_prefetch_wait(None)
-            return
+            return False
+
+        self.pipelined_prefetch_steps += 1
 
         def _wait_cpu(layer_idx: int) -> None:
             if not self._awaited[layer_idx]:
@@ -790,6 +862,7 @@ class HostKVCache:
                 self._copy_layer_h2d(l1_cache, layer_idx, plan)
 
         l1_cache.set_prefetch_wait(_wait_cpu)
+        return True
 
     def end_prefetch(self, l1_cache: L1Cache) -> None:
         """Finish a step's layer-pipelined prefetch (flushes any unvisited layers on CPU)."""
@@ -808,3 +881,12 @@ class HostKVCache:
         for s in self.k_scale + self.v_scale + self.latent_scale:
             s.fill_(1.0)
         self.last_pipelined_layers = []
+        self.last_prefetch_was_pipelined = False
+        self.h2d_blocks_copied = 0
+        self.d2h_blocks_copied = 0
+        self.h2d_bytes_copied = 0
+        self.d2h_bytes_copied = 0
+        self.prefetch_steps = 0
+        self.pipelined_prefetch_steps = 0
+        self.bulk_prefetch_steps = 0
+        self.spill_steps = 0

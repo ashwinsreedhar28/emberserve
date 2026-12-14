@@ -2,18 +2,38 @@
   "payload": {
     "schema_version": "1.0",
     "algorithm": "Ed25519+SHA-256",
-    "generated_at_utc": "2026-12-14T19:00:27.115564+00:00",
+    "generated_at_utc": "2026-12-14T20:27:11.471901+00:00",
     "zero_pickle_verified": true,
     "files": [
       {
         "path": "REPRODUCIBILITY_LOCK.json",
-        "bytes": 8959,
-        "sha256": "a9ff70b43eb285b1335804939b375005c8c217439e291ed3fc6e18adaf81948a"
+        "bytes": 9260,
+        "sha256": "ee8d7aeb1daee4222c9c9c58cf4e9e73c6ce79b5841d5ad4717b0c8e43bfef4b"
       },
       {
         "path": "results/evolving_infra_h100_engine_l2_7b.json",
         "bytes": 13995,
         "sha256": "c5a08a08441b76dfd7abb9802b76ec901576b9ce852025d8daf8de78f1402dfa"
+      },
+      {
+        "path": "results/evolving_infra_h100_engine_l2_7b_adaptive.json",
+        "bytes": 39998,
+        "sha256": "5b85bd953fee1eb7ef684de51b8b491571124f9148b8ea3a039897491a2bd4c1"
+      },
+      {
+        "path": "results/evolving_infra_h100_forkable_steering_7b.json",
+        "bytes": 5137,
+        "sha256": "1454a5533bb683d1e379b4dfcf4d820baa95ea5f5480db3cc10bff5ff61acd93"
+      },
+      {
+        "path": "results/evolving_infra_h100_forkable_steering_moonlight16b.json",
+        "bytes": 5123,
+        "sha256": "7b28d2319647c79561fce142e1340ab603121cf1aee808a4e949e280b397340f"
+      },
+      {
+        "path": "results/evolving_infra_h100_mla_l2_moonlight16b.json",
+        "bytes": 30061,
+        "sha256": "a52cfebc94b57e6de12e1ae4d1e829296a60a3a8cd04f624e0c16eeac01109ef"
       },
       {
         "path": "results/evolving_infra_h100_nsys_overlap_7b_ctx16k_fp16.json",
@@ -31,6 +51,11 @@
         "sha256": "efcb2dd47e041bbf59a6ff80aaeae16bb644cdd30d7c915d874795b822d6563a"
       },
       {
+        "path": "results/evolving_infra_h100_nsys_sym_pd_moonlight16b.json",
+        "bytes": 1147,
+        "sha256": "c9040db6db772a931c5ecc276cecc4c98eeb2f04924e6bc634b578f8090ff60a"
+      },
+      {
         "path": "results/evolving_infra_h100_pcie_micro_7b_matrix.json",
         "bytes": 7160,
         "sha256": "26c798ae8a592982d5bdcf1acf1c68b9dbf922e5c5d686d88c987d0296896b9c"
@@ -39,6 +64,11 @@
         "path": "results/evolving_infra_h100_sym_pd_7b.json",
         "bytes": 782,
         "sha256": "1bf9f0bed230e84b00bc0b10f8b272ad510073c48943e3fea1f52fdcf67ed6d5"
+      },
+      {
+        "path": "results/evolving_infra_h100_sym_pd_moonlight16b.json",
+        "bytes": 1043,
+        "sha256": "aad8dc7c7a157c7645f9e21982d3573bda9c8f781ade7773d7f2da5b50e7ae06"
       },
       {
         "path": "results/evolving_infra_smoke_nsys_overlap_05b.json",
@@ -67,7 +97,7 @@
       }
     ]
   },
-  "canonical_payload_sha256": "803cf7102a83ef7a202f7c7b9830f4a60a1836c92de8fc7199830e96c82f5cf4",
-  "public_key_ed25519_b64": "+Yyx8p+rpX1vOMV6LAPSGEH4ohRgy9o/rTGNLsiPhCY=",
-  "signature_ed25519_b64": "Onj7TM1xjhYsFtMSBDf5QzIa8CFZCByfTaLIvlcfjpzwl8ajPb969sZfZJzcyccGxkegFyZWQ3Y/xbMK0f5mAQ=="
+  "canonical_payload_sha256": "f798733943904cd7b3370200c132e066d719e6e4293050966f1ae90da801b7c4",
+  "public_key_ed25519_b64": "/2Re1p1jNDTu/ZIwn7tfMxSylbnPpyGHp+k97FApYTQ=",
+  "signature_ed25519_b64": "YgNKpdnqoIA3wIKwt+6Fkyq7e6KoGDmoOUk2oUyWJpLpvysDldy4iRJDXIkw5pZxC4nIXC1ryY8Djx+p1wifCQ=="
 }

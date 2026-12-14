@@ -81,6 +81,14 @@ class RotaryEmbedding(nn.Module):
         self._cos = emb.cos()
         self._sin = emb.sin()
 
+    def ensure_max_seq_len(self, min_len: int) -> None:
+        """Ensure cached RoPE cos/sin tables cover `[0, min_len)` so unmasked GPU RoPE
+        kernels never read past `max_position_embeddings` when `max_model_len` is larger."""
+        if int(min_len) > self.max_position_embeddings:
+            self.max_position_embeddings = int(min_len)
+            self._cos = None
+            self._sin = None
+
     def tables(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """cos/sin rows `[num_tokens, D]` (float32) for the given int64 positions."""
         if self._cos is None or self._cos.device != positions.device:

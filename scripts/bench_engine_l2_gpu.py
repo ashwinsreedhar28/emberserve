@@ -33,9 +33,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from emberserve.config import EngineConfig, ModelConfig  # noqa: E402
+from emberserve.config import EngineConfig, MLAConfig, ModelConfig, MoEConfig  # noqa: E402
 from emberserve.engine import LLMEngine  # noqa: E402
 from emberserve.kv.prefix_cache import EvictionPriority  # noqa: E402
+from emberserve.model.deepseek import DeepseekForCausalLM  # noqa: E402
 from emberserve.model.qwen2 import Qwen2ForCausalLM, reset_parameters_deterministic  # noqa: E402
 from emberserve.model.weights import load_model  # noqa: E402
 from emberserve.sched.request import SamplingParams  # noqa: E402
@@ -75,7 +76,7 @@ def _exact_float64_kl(logits_ref: torch.Tensor, logits_approx: torch.Tensor) -> 
 
 
 def benchmark_context_size(
-    model: Qwen2ForCausalLM,
+    model: torch.nn.Module,
     mcfg: ModelConfig,
     *,
     device: str,
@@ -91,11 +92,13 @@ def benchmark_context_size(
     ctx_blocks = ctx_tokens // block_size
     wake_len = ctx_tokens + query_tokens
     wake_blocks = (wake_len + block_size - 1) // block_size
-    # Size L1 tightly so one churn prompt evicts 100% of the sleeping prefix into L2.
+    # Size L1 tightly so two half-L1 churn prompts evict 100% of the sleeping prefix into L2
+    # while keeping every single prompt strictly <= wake_len (within max_position_embeddings).
     l1_blocks = wake_blocks + 2
     l2_blocks = ctx_blocks * 4 + 32
-    churn_len = (l1_blocks - 1) * block_size + 1
-    max_len = max(wake_len, churn_len) + 64
+    churn_part_blocks = (l1_blocks + 1) // 2
+    churn_part_len = churn_part_blocks * block_size + 1
+    max_len = max(wake_len, churn_part_len) + 16
     cuda = device.startswith("cuda")
     sync = torch.cuda.synchronize if cuda else (lambda: None)
 
@@ -106,15 +109,21 @@ def benchmark_context_size(
     else:
         base_ctx = _deterministic_prompt_ids(vocab, ctx_tokens, f"ctx:{ctx_tokens}")
         query_sfx = _deterministic_prompt_ids(vocab, query_tokens, f"q:{ctx_tokens}:{query_tokens}")
-    churn_prompt = _deterministic_prompt_ids(
-        vocab, churn_len, f"churn:{ctx_tokens}"
+    churn_prompt_a = _deterministic_prompt_ids(
+        vocab, churn_part_len, f"churn_a:{ctx_tokens}"
+    )
+    churn_prompt_b = _deterministic_prompt_ids(
+        vocab, churn_part_len, f"churn_b:{ctx_tokens}"
     )
 
-    arms = (
+    arms: tuple[tuple[str, int, str, bool | str], ...] = (
         ("no_l2_recompute", 0, "auto", False),
         ("l2_fp16_serialized", l2_blocks, "auto", False),
         ("l2_fp16_pipelined", l2_blocks, "auto", True),
+        ("l2_fp16_auto", l2_blocks, "auto", "auto"),
+        ("l2_fp8_serialized", l2_blocks, "fp8", False),
         ("l2_fp8_pipelined", l2_blocks, "fp8", True),
+        ("l2_fp8_auto", l2_blocks, "fp8", "auto"),
     )
     arm_results: dict[str, dict] = {}
     wake_logits_by_arm: dict[str, torch.Tensor] = {}
@@ -144,9 +153,10 @@ def benchmark_context_size(
         eng.add_request("seed-0", p_init, sp)
         while eng.has_unfinished_requests():
             eng.step()
-        eng.add_request("churn-0", churn_prompt, sp)
-        while eng.has_unfinished_requests():
-            eng.step()
+        for c_idx, cp in enumerate((churn_prompt_a, churn_prompt_b)):
+            eng.add_request(f"churn-0-{c_idx}", cp, sp)
+            while eng.has_unfinished_requests():
+                eng.step()
         h2d_kl_before = eng.host_cache.h2d_blocks_copied if eng.host_cache is not None else 0
         eng.add_request("wake-kl", base_ctx + query_sfx, sp)
         so_kl = eng.scheduler.schedule()
@@ -170,12 +180,14 @@ def benchmark_context_size(
                 eng.step()
 
             # Evict sleeping prefix out of L1 (spilling 100% of `ctx_blocks` into L2 when n_host > 0).
-            churn_it = [(churn_prompt[0] + salt) % (vocab - 4) + 2] + churn_prompt[1:]
+            churn_it_a = [(churn_prompt_a[0] + salt) % (vocab - 4) + 2] + churn_prompt_a[1:]
+            churn_it_b = [(churn_prompt_b[0] + salt) % (vocab - 4) + 2] + churn_prompt_b[1:]
             sync()
             t_ev0 = time.perf_counter()
-            eng.add_request(f"evict-{it}", churn_it, sp)
-            while eng.has_unfinished_requests():
-                eng.step()
+            for c_idx, c_seq in enumerate((churn_it_a, churn_it_b)):
+                eng.add_request(f"evict-{it}-{c_idx}", c_seq, sp)
+                while eng.has_unfinished_requests():
+                    eng.step()
             sync()
             ev_ms = (time.perf_counter() - t_ev0) * 1e3
 
@@ -183,8 +195,9 @@ def benchmark_context_size(
             # restoration + `query_tokens` compute without an unrelated D2H spill of `churn_it`.
             pc = eng.block_manager._prefix
             if pc is not None:
-                for h_c in eng.block_manager.full_chain_hashes(churn_it):
-                    pc.set_hash_priority(h_c, EvictionPriority.DEAD_COMPACTED)
+                for c_seq in (churn_it_a, churn_it_b):
+                    for h_c in eng.block_manager.full_chain_hashes(c_seq):
+                        pc.set_hash_priority(h_c, EvictionPriority.DEAD_COMPACTED)
 
             before_h2d = eng.host_cache.h2d_blocks_copied if eng.host_cache is not None else 0
             before_d2h = eng.host_cache.d2h_blocks_copied if eng.host_cache is not None else 0
@@ -215,6 +228,7 @@ def benchmark_context_size(
         wake_latencies_ms.sort()
         q25 = wake_latencies_ms[len(wake_latencies_ms) // 4]
         q75 = wake_latencies_ms[(3 * len(wake_latencies_ms)) // 4]
+        hc = eng.host_cache
         arm_results[arm_name] = {
             "wake_p50_ms": statistics.median(wake_latencies_ms),
             "wake_mean_ms": statistics.mean(wake_latencies_ms),
@@ -222,6 +236,14 @@ def benchmark_context_size(
             "evict_d2h_step_p50_ms": statistics.median(evict_d2h_latencies_ms),
             "h2d_blocks_per_wake": h2d_blocks_total / max(1, iters),
             "prefill_tokens_computed_on_wake": query_tokens if n_host > 0 else wake_len,
+            "l2_bytes_per_token": (
+                hc.bytes_per_block_all_layers() / block_size if hc is not None else 0.0
+            ),
+            "pipelined_prefetch_steps": hc.pipelined_prefetch_steps if hc is not None else 0,
+            "bulk_prefetch_steps": hc.bulk_prefetch_steps if hc is not None else 0,
+            "last_prefetch_was_pipelined": (
+                hc.last_prefetch_was_pipelined if hc is not None else False
+            ),
         }
 
     kl_fp16_pipe_vs_recompute = _exact_float64_kl(
@@ -232,6 +254,10 @@ def benchmark_context_size(
         wake_logits_by_arm["l2_fp16_pipelined"],
         wake_logits_by_arm["l2_fp8_pipelined"],
     )
+    kl_fp8_auto_vs_fp16_auto = _exact_float64_kl(
+        wake_logits_by_arm["l2_fp16_auto"],
+        wake_logits_by_arm["l2_fp8_auto"],
+    )
     return {
         "context_tokens": ctx_tokens,
         "query_tokens": query_tokens,
@@ -240,17 +266,30 @@ def benchmark_context_size(
             arm_results["no_l2_recompute"]["wake_p50_ms"]
             / arm_results["l2_fp16_pipelined"]["wake_p50_ms"]
         ),
+        "speedup_fp16_auto_vs_recompute": (
+            arm_results["no_l2_recompute"]["wake_p50_ms"]
+            / arm_results["l2_fp16_auto"]["wake_p50_ms"]
+        ),
         "speedup_fp8_pipe_vs_fp16_serial": (
             arm_results["l2_fp16_serialized"]["wake_p50_ms"]
             / arm_results["l2_fp8_pipelined"]["wake_p50_ms"]
+        ),
+        "speedup_fp8_auto_vs_fp16_serial": (
+            arm_results["l2_fp16_serialized"]["wake_p50_ms"]
+            / arm_results["l2_fp8_auto"]["wake_p50_ms"]
         ),
         "speedup_fp8_pipe_vs_recompute": (
             arm_results["no_l2_recompute"]["wake_p50_ms"]
             / arm_results["l2_fp8_pipelined"]["wake_p50_ms"]
         ),
+        "speedup_fp8_auto_vs_recompute": (
+            arm_results["no_l2_recompute"]["wake_p50_ms"]
+            / arm_results["l2_fp8_auto"]["wake_p50_ms"]
+        ),
         "exact_float64_full_vocab_kl": {
             "fp16_l2_vs_full_recompute": kl_fp16_pipe_vs_recompute,
             "fp8_l2_vs_fp16_l2": kl_fp8_vs_fp16,
+            "fp8_auto_vs_fp16_auto": kl_fp8_auto_vs_fp16_auto,
         },
     }
 
@@ -259,6 +298,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", default=None)
     ap.add_argument("--tiny", action="store_true")
+    ap.add_argument("--tiny-mla", action="store_true",
+                    help="run $0 CPU smoke check on a tiny MLA + MoE DeepseekForCausalLM")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--dtype", default="float32")
     ap.add_argument("--attn-backend", default="paged_torch")
@@ -275,7 +316,38 @@ def main() -> int:
     args = ap.parse_args()
 
     dtype = EngineConfig.dtype_from_str(args.dtype)
-    if args.tiny:
+    if args.tiny_mla:
+        mcfg = ModelConfig(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            max_position_embeddings=4096,
+            attention_bias=False,
+            model_type="deepseek_v3",
+            mla=MLAConfig(
+                q_lora_rank=None,
+                kv_lora_rank=32,
+                qk_nope_head_dim=16,
+                qk_rope_head_dim=16,
+                v_head_dim=16,
+            ),
+            moe=MoEConfig(
+                hidden_size=64,
+                moe_intermediate_size=32,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                n_shared_experts=1,
+            ),
+            first_k_dense_replace=1,
+        )
+        model: torch.nn.Module = DeepseekForCausalLM(mcfg)
+        reset_parameters_deterministic(model, 17)
+        model = model.to(args.device, dtype).eval()
+        model_name = "tiny_mla_moe"
+    elif args.tiny:
         mcfg = ModelConfig.tiny(num_hidden_layers=4, max_position_embeddings=4096)
         model = Qwen2ForCausalLM(mcfg)
         reset_parameters_deterministic(model, 11)
@@ -283,7 +355,7 @@ def main() -> int:
         model_name = "tiny"
     else:
         if not args.model:
-            raise SystemExit("--model DIR required unless --tiny")
+            raise SystemExit("--model DIR required unless --tiny or --tiny-mla")
         model = load_model(args.model, device=args.device, dtype=dtype).eval()
         mcfg = ModelConfig.from_hf_dir(args.model)
         model_name = Path(args.model).name
@@ -329,10 +401,13 @@ def main() -> int:
             print(
                 f"ctx={ctx:>6} q={q_tok:>4} | "
                 f"recomp={a['no_l2_recompute']['wake_p50_ms']:>7.2f} ms | "
-                f"fp16_ser={a['l2_fp16_serialized']['wake_p50_ms']:>7.2f} ms | "
-                f"fp16_pipe={a['l2_fp16_pipelined']['wake_p50_ms']:>7.2f} ms | "
-                f"fp8_pipe={a['l2_fp8_pipelined']['wake_p50_ms']:>7.2f} ms "
-                f"({r['speedup_fp8_pipe_vs_recompute']:.2f}x vs recomp, "
+                f"fp16_ser={a['l2_fp16_serialized']['wake_p50_ms']:>7.2f} | "
+                f"fp16_pipe={a['l2_fp16_pipelined']['wake_p50_ms']:>7.2f} | "
+                f"fp16_auto={a['l2_fp16_auto']['wake_p50_ms']:>7.2f} | "
+                f"fp8_ser={a['l2_fp8_serialized']['wake_p50_ms']:>7.2f} | "
+                f"fp8_pipe={a['l2_fp8_pipelined']['wake_p50_ms']:>7.2f} | "
+                f"fp8_auto={a['l2_fp8_auto']['wake_p50_ms']:>7.2f} ms "
+                f"({r['speedup_fp8_auto_vs_recompute']:.2f}x vs recomp, "
                 f"FP8 full-vocab KL mean={kl8['mean_kl_nats']:.2e} max={kl8['max_kl_nats']:.2e} "
                 f"top1={kl8['top1_match_rate']*100:.1f}%)",
                 flush=True,
@@ -346,6 +421,9 @@ def main() -> int:
                 {
                     "kind": "bench_engine_l2_gpu",
                     "model": model_name,
+                    "is_mla": mcfg.mla is not None,
+                    "is_moe": mcfg.moe is not None,
+                    "model_kv_bytes_per_token_l1": mcfg.kv_bytes_per_token(dtype),
                     "device": args.device,
                     "dtype": args.dtype,
                     "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,

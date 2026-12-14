@@ -42,6 +42,7 @@ from emberserve.model.weights import load_model
 from emberserve.sampling import Sampler, check_stop
 from emberserve.sched.request import FinishReason, Request, RequestOutput, SamplingParams
 from emberserve.sched.scheduler import Scheduler, SchedulerOutput
+from emberserve.steering import BatchSteeringPlan, SubspaceSteeringSpec
 from emberserve.tokenizer import IncrementalDetokenizer, Tokenizer, has_tokenizer
 
 
@@ -218,6 +219,9 @@ class LLMEngine:
         self.model = model.eval()
         self.model_config = model_config
         self.config = engine_config
+        rotary = getattr(getattr(self.model, "model", None), "rotary_emb", None)
+        if rotary is not None and hasattr(rotary, "ensure_max_seq_len"):
+            rotary.ensure_max_seq_len(engine_config.max_model_len)
         self.device = torch.device(engine_config.device)
         self.dtype = engine_config.dtype
         self.tokenizer = tokenizer
@@ -295,6 +299,7 @@ class LLMEngine:
         self.prefill_or_mixed_steps = 0
         self._last_step_was_prefill: bool | None = None
         self._active_pipelined_prefetch = False
+        self._staged_step_tokens = 0
         # Async scheduling state: the launched-but-unread step, and two pinned host
         # buffers its tokens land in (alternating, so a buffer is never overwritten before
         # the step that filled it has been resolved).
@@ -619,14 +624,21 @@ class LLMEngine:
                     continue
                 plan: StepPlan = msg[1]
                 input_ids, meta = self._materialize(plan)
-                self._execute_kv_transfers(plan.d2h_pairs, plan.h2d_pairs)
+                self._execute_kv_transfers(
+                    plan.d2h_pairs, plan.h2d_pairs, step_tokens=len(plan.tokens)
+                )
                 tpdist.broadcast_tensor(input_ids)
                 self._forward(input_ids, meta, plan.is_prefill)
 
     # ---- request API ----------------------------------------------------------------
     def add_request(self, request_id: str, prompt: str | list[int],
                     sampling_params: SamplingParams | None = None,
-                    arrival_time: float | None = None, metadata: dict | None = None) -> Request:
+                    arrival_time: float | None = None, metadata: dict | None = None,
+                    steering: SubspaceSteeringSpec | None = None) -> Request:
+        if steering is not None and self.tp.size > 1:
+            raise ValueError(
+                "per-request activation steering currently requires tensor_parallel_size=1"
+            )
         if isinstance(prompt, str):
             if self.tokenizer is None:
                 raise ValueError("engine has no tokenizer; pass prompt token ids")
@@ -638,7 +650,8 @@ class LLMEngine:
                              f"{self.model_config.vocab_size})")
         req = Request(request_id=request_id, prompt_token_ids=prompt_ids,
                       sampling_params=sampling_params or SamplingParams(),
-                      seq_id=self._next_seq_id, metadata=metadata or {})
+                      seq_id=self._next_seq_id, metadata=metadata or {},
+                      steering=steering)
         if arrival_time is not None:
             req.arrival_time = arrival_time
         self._next_seq_id += 1
@@ -784,12 +797,18 @@ class LLMEngine:
         """
         d2h = getattr(self, "_staged_d2h", None) or self.block_manager.consume_pending_d2h()
         h2d = getattr(self, "_staged_h2d", None) or self.block_manager.consume_pending_h2d()
+        step_tokens = getattr(self, "_staged_step_tokens", 0)
         self._staged_d2h = []
         self._staged_h2d = []
-        return self._execute_kv_transfers(d2h, h2d)
+        self._staged_step_tokens = 0
+        return self._execute_kv_transfers(d2h, h2d, step_tokens=step_tokens)
 
     def _execute_kv_transfers(
-        self, d2h: list[tuple[int, int]], h2d: list[tuple[int, int]]
+        self,
+        d2h: list[tuple[int, int]],
+        h2d: list[tuple[int, int]],
+        *,
+        step_tokens: int = 0,
     ) -> bool:
         self._active_pipelined_prefetch = False
         if self.host_cache is None:
@@ -799,10 +818,12 @@ class LLMEngine:
         if d2h:
             self.host_cache.spill_blocks(l1_cache, d2h, block_overwrite_guard=True)
         if h2d:
-            self.host_cache.begin_prefetch(
-                l1_cache, h2d, pipelined=self.config.layer_pipelined_prefetch
+            self._active_pipelined_prefetch = self.host_cache.begin_prefetch(
+                l1_cache,
+                h2d,
+                pipelined=self.config.layer_pipelined_prefetch,
+                step_tokens=step_tokens,
             )
-            self._active_pipelined_prefetch = bool(self.config.layer_pipelined_prefetch)
             return self._active_pipelined_prefetch
         return False
 
@@ -822,7 +843,12 @@ class LLMEngine:
         self._active_pipelined_prefetch = False
         l1_cache = getattr(self.backend, "cache", None) if active_pipe else None
         try:
-            if self.graph_runner is not None and not is_prefill and not active_pipe:
+            if (
+                self.graph_runner is not None
+                and not is_prefill
+                and not active_pipe
+                and meta.steering_plan is None
+            ):
                 self.decode_graph_steps += 1
                 logits = self.graph_runner.run(input_ids, meta, clone_logits=False)
             elif self.piecewise_runner is not None:
@@ -984,7 +1010,13 @@ class LLMEngine:
             self._tp_step_open = True
             tpdist.broadcast_object(("step", plan))
         input_ids, meta = self._materialize(plan)
-        has_pipe = self._execute_kv_transfers(plan.d2h_pairs, plan.h2d_pairs)
+        if any(r.steering is not None for r in so.scheduled):
+            meta.steering_plan = BatchSteeringPlan.from_step(
+                so.scheduled, so.query_lens, plan.starts, self.device
+            )
+        has_pipe = self._execute_kv_transfers(
+            plan.d2h_pairs, plan.h2d_pairs, step_tokens=len(plan.tokens)
+        )
         if self.tp.size > 1:
             tpdist.broadcast_tensor(input_ids)
         l1_cache = getattr(self.backend, "cache", None) if has_pipe else None
@@ -1008,8 +1040,13 @@ class LLMEngine:
             self._tp_step_open = True
             tpdist.broadcast_object(("step", plan))
         input_ids, meta = self._materialize(plan)
+        if any(r.steering is not None for r in so.scheduled):
+            meta.steering_plan = BatchSteeringPlan.from_step(
+                so.scheduled, so.query_lens, plan.starts, self.device
+            )
         self._staged_d2h = plan.d2h_pairs
         self._staged_h2d = plan.h2d_pairs
+        self._staged_step_tokens = len(plan.tokens)
         if self.tp.size > 1:
             tpdist.broadcast_tensor(input_ids)
         return input_ids, meta
@@ -1382,6 +1419,8 @@ class LLMEngine:
             "l2_d2h_blocks": hc.d2h_blocks_copied if hc is not None else 0,
             "l2_h2d_bytes": hc.h2d_bytes_copied if hc is not None else 0,
             "l2_d2h_bytes": hc.d2h_bytes_copied if hc is not None else 0,
+            "l2_pipelined_steps": hc.pipelined_prefetch_steps if hc is not None else 0,
+            "l2_bulk_steps": hc.bulk_prefetch_steps if hc is not None else 0,
         }
 
     def reset(self) -> None:

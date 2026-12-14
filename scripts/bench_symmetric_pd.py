@@ -34,7 +34,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from emberserve.config import EngineConfig, ModelConfig  # noqa: E402
+from emberserve.config import EngineConfig, MLAConfig, ModelConfig, MoEConfig  # noqa: E402
 from emberserve.engine import LLMEngine  # noqa: E402
 from emberserve.sched.request import SamplingParams  # noqa: E402
 
@@ -57,6 +57,41 @@ def build_engine(args: argparse.Namespace) -> LLMEngine:
         max_num_batched_tokens=args.max_num_batched_tokens,
         max_model_len=args.max_model_len,
     )
+    if args.tiny_mla:
+        from emberserve.model.deepseek import DeepseekForCausalLM
+        from emberserve.model.qwen2 import reset_parameters_deterministic
+
+        mcfg = ModelConfig(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            max_position_embeddings=512,
+            attention_bias=False,
+            model_type="deepseek_v3",
+            mla=MLAConfig(
+                q_lora_rank=None,
+                kv_lora_rank=32,
+                qk_nope_head_dim=16,
+                qk_rope_head_dim=16,
+                v_head_dim=16,
+            ),
+            moe=MoEConfig(
+                hidden_size=64,
+                moe_intermediate_size=32,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                n_shared_experts=1,
+            ),
+            first_k_dense_replace=1,
+        )
+        model = DeepseekForCausalLM(mcfg)
+        reset_parameters_deterministic(model, 0)
+        if ecfg.num_gpu_blocks is None:
+            ecfg.num_gpu_blocks = 512
+        return LLMEngine(model, mcfg, ecfg, tokenizer=None)
     if args.tiny:
         from emberserve.model.qwen2 import Qwen2ForCausalLM, reset_parameters_deterministic
 
@@ -71,6 +106,36 @@ def build_engine(args: argparse.Namespace) -> LLMEngine:
     return LLMEngine.from_pretrained(args.model, ecfg)
 
 
+def _load_real_token_stream(
+    engine: LLMEngine, args: argparse.Namespace
+) -> tuple[list[int] | None, str]:
+    if args.prompt_tokens_json:
+        toks = json.loads(Path(args.prompt_tokens_json).read_text())
+        return list(toks), f"tokens_json:{Path(args.prompt_tokens_json).name}"
+    if args.eval_swe_text_json and engine.tokenizer is not None:
+        entries = json.loads(Path(args.eval_swe_text_json).read_text())
+        encoded: list[int] = []
+        for ent in entries:
+            encoded.extend(engine.tokenizer.encode(ent["text"]))
+        ids = [str(ent.get("instance_id", "?")) for ent in entries]
+        return encoded, f"nebius/SWE-agent-trajectories:{','.join(ids)}"
+    return None, "synthetic_rng_cpu_only"
+
+
+def _slice_tokens(
+    real_stream: list[int] | None,
+    cursor: int,
+    length: int,
+    rng: random.Random,
+    vocab: int,
+) -> tuple[list[int], int]:
+    if real_stream and len(real_stream) >= length:
+        if cursor + length > len(real_stream):
+            cursor = cursor % max(1, len(real_stream) - length)
+        return list(real_stream[cursor : cursor + length]), cursor + length
+    return [rng.randrange(2, vocab) for _ in range(length)], cursor
+
+
 def run_symmetric_pd(engine: LLMEngine, args: argparse.Namespace) -> dict:
     cuda = engine.device.type == "cuda"
     push = torch.cuda.nvtx.range_push if (cuda and args.nsys) else (lambda _m: None)
@@ -79,6 +144,8 @@ def run_symmetric_pd(engine: LLMEngine, args: argparse.Namespace) -> dict:
 
     rng = random.Random(args.seed)
     vocab = engine.model_config.vocab_size
+    real_stream, prompt_source = _load_real_token_stream(engine, args)
+    cursor = 0
     total_decode_tokens = (
         args.decode_steps_per_phase * (args.num_bursts + 1)
         + args.num_bursts * args.burst_decode_tokens
@@ -89,7 +156,7 @@ def run_symmetric_pd(engine: LLMEngine, args: argparse.Namespace) -> dict:
 
     # 1. Admit background decode pool and prefill to steady-state decode.
     for i in range(args.decode_seqs):
-        ids = [rng.randrange(2, vocab) for _ in range(args.decode_prompt_len)]
+        ids, cursor = _slice_tokens(real_stream, cursor, args.decode_prompt_len, rng, vocab)
         engine.add_request(
             f"bg-{i}", ids, sp_bg, metadata={"role": "steady_decode"}
         )
@@ -124,7 +191,9 @@ def run_symmetric_pd(engine: LLMEngine, args: argparse.Namespace) -> dict:
         # then immediately measure post-burst decode steps in the same loop.
         for b_idx in range(args.num_bursts):
             for j in range(args.burst_seqs):
-                b_ids = [rng.randrange(2, vocab) for _ in range(args.burst_prompt_len)]
+                b_ids, cursor = _slice_tokens(
+                    real_stream, cursor, args.burst_prompt_len, rng, vocab
+                )
                 engine.add_request(
                     f"vljepa-b{b_idx}-{j}",
                     b_ids,
@@ -170,9 +239,14 @@ def run_symmetric_pd(engine: LLMEngine, args: argparse.Namespace) -> dict:
 
     return {
         "kind": "bench_symmetric_pd",
+        "model": Path(args.model).name if args.model else ("tiny_mla_moe" if args.tiny_mla else "tiny"),
+        "is_mla": engine.model_config.mla is not None,
+        "is_moe": engine.model_config.moe is not None,
         "device": args.device,
         "dtype": args.dtype,
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
         "attn_backend": args.attn_backend,
+        "prompt_source": prompt_source,
         "enable_cuda_graphs": args.enable_cuda_graphs,
         "piecewise_cuda_graphs": args.piecewise_cuda_graphs,
         "enable_chunked_prefill": args.enable_chunked_prefill,
@@ -192,6 +266,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", default=None)
     ap.add_argument("--tiny", action="store_true")
+    ap.add_argument("--tiny-mla", action="store_true")
+    ap.add_argument("--eval-swe-text-json", default=None,
+                    help="optional JSON list of verbatim SWE-agent evaluation trajectories")
+    ap.add_argument("--prompt-tokens-json", default=None)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--dtype", default="float32")
     ap.add_argument("--attn-backend", default="paged_torch")
@@ -218,7 +296,7 @@ def main() -> int:
     ap.add_argument("--nsys", action="store_true")
     ap.add_argument("--json", default=None)
     args = ap.parse_args()
-    if args.tiny:
+    if args.tiny or args.tiny_mla:
         args.decode_prompt_len = min(args.decode_prompt_len, 24)
         args.burst_prompt_len = min(args.burst_prompt_len, 64)
         args.max_model_len = min(args.max_model_len, 256)

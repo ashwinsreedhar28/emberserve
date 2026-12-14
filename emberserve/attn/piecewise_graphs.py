@@ -176,10 +176,13 @@ class PiecewiseGraphRunner:
         self.hidden[:n].copy_(inner.embed_tokens(input_ids))
         self.positions[:n].copy_(meta.positions)
         pre_views = tuple(buf[:n] for buf in self.pre_bufs)
+        steering = meta.steering_plan
         for i, layer in enumerate(self.layers):
             self.graphs_pre[i, t].replay()
             self.attn_out[:n].copy_(layer.attend(pre_views, self.backend, meta))
             self.graphs_post[i, t].replay()
+            if steering is not None:
+                steering.apply_after_layer(i, self.hidden[:n], self.residual[:n])
         normed, _ = inner.norm.forward_with_residual(self.hidden[:n], self.residual[:n])
         return self.model.compute_logits(normed, meta)
 

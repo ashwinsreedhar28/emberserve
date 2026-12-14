@@ -9,6 +9,10 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from emberserve.steering import SubspaceSteeringSpec
 
 
 @dataclass
@@ -82,6 +86,8 @@ class Request:
     finished_time: float | None = None
     # Free-form metadata for the server (e.g. prompt text, chat template info).
     metadata: dict = field(default_factory=dict)
+    # Optional per-request activation subspace/additive steering starting at `steer_start_pos`.
+    steering: "SubspaceSteeringSpec | None" = None
 
     # ---- derived ---------------------------------------------------------
     @property
