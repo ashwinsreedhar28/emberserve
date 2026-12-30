@@ -43,6 +43,7 @@ from emberserve.steering import (  # noqa: E402
     LayerSteering,
     SubspaceSteeringSpec,
     _check_safetensors_path,
+    compute_latent_geometry_profile,
     compute_svreg_profile,
     orthonormal_basis_f64,
     save_steering_profiles_safetensors,
@@ -400,6 +401,13 @@ def main(argv: list[str] | None = None) -> int:
         collapse_ratio_floor=float(args.collapse_floor),
         rms_drift_tol=float(args.rms_drift_tol),
     )
+    latent_geometry = compute_latent_geometry_profile(
+        before_val,
+        after_val,
+        target_subspace=target_subspaces,
+        n_directions=int(args.n_directions),
+        seed=int(args.seed),
+    )
 
     passed = bool(svreg["summary"]["passed"])
     should_write = passed or bool(args.allow_unsafe)
@@ -451,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         "out_sha256": out_sha256,
         "exit_code": exit_code,
         "svreg": svreg,
+        "latent_geometry": latent_geometry,
     }
 
     if args.audit_json:
@@ -459,10 +468,13 @@ def main(argv: list[str] | None = None) -> int:
         audit_path.write_text(json.dumps(audit, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     summary = svreg["summary"]
+    geom_summary = latent_geometry["summary"]
     msg = (
         f"[calibrate] profile={profile_name} passed={passed} action={gate_action} "
         f"off_target_min_q={summary['worst_off_target_min_quantile_slice_var_ratio']} "
-        f"max_abs_rms_rel_drift={summary['max_abs_rms_rel_drift']:.4f}"
+        f"max_abs_rms_rel_drift={summary['max_abs_rms_rel_drift']:.4f} "
+        f"min_l2_spearman={geom_summary['min_pairwise_l2_spearman']:.4f} "
+        f"min_knn_jaccard={geom_summary['min_platonic_knn_jaccard']:.4f}"
     )
     print(msg, file=sys.stdout if exit_code == 0 else sys.stderr, flush=True)
     return exit_code
